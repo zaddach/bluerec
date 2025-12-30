@@ -1,0 +1,221 @@
+/// A2DP codec definitions and utilities
+use anyhow::Result;
+
+// A2DP Codec IDs
+pub const A2DP_CODEC_SBC: u8 = 0x00;
+pub const A2DP_CODEC_MPEG12: u8 = 0x01;
+pub const A2DP_CODEC_MPEG24: u8 = 0x02;
+pub const A2DP_CODEC_ATRAC: u8 = 0x03;
+
+// SBC Capabilities
+// Sampling Frequency
+pub const SBC_SAMPLING_FREQ_16000: u8 = 1 << 3;
+pub const SBC_SAMPLING_FREQ_32000: u8 = 1 << 2;
+pub const SBC_SAMPLING_FREQ_44100: u8 = 1 << 1;
+pub const SBC_SAMPLING_FREQ_48000: u8 = 1 << 0;
+
+// Channel Mode
+pub const SBC_CHANNEL_MODE_MONO: u8 = 1 << 3;
+pub const SBC_CHANNEL_MODE_DUAL_CHANNEL: u8 = 1 << 2;
+pub const SBC_CHANNEL_MODE_STEREO: u8 = 1 << 1;
+pub const SBC_CHANNEL_MODE_JOINT_STEREO: u8 = 1 << 0;
+
+// Block Length
+pub const SBC_BLOCK_LENGTH_4: u8 = 1 << 3;
+pub const SBC_BLOCK_LENGTH_8: u8 = 1 << 2;
+pub const SBC_BLOCK_LENGTH_12: u8 = 1 << 1;
+pub const SBC_BLOCK_LENGTH_16: u8 = 1 << 0;
+
+// Subbands
+pub const SBC_SUBBANDS_4: u8 = 1 << 1;
+pub const SBC_SUBBANDS_8: u8 = 1 << 0;
+
+// Allocation Method
+pub const SBC_ALLOCATION_SNR: u8 = 1 << 1;
+pub const SBC_ALLOCATION_LOUDNESS: u8 = 1 << 0;
+
+#[derive(Debug, Clone)]
+pub struct SbcConfiguration {
+    pub sampling_frequency: u32,
+    pub channel_mode: ChannelMode,
+    pub block_length: u8,
+    pub subbands: u8,
+    pub allocation_method: AllocationMethod,
+    pub min_bitpool: u8,
+    pub max_bitpool: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ChannelMode {
+    Mono,
+    DualChannel,
+    Stereo,
+    JointStereo,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AllocationMethod {
+    SNR,
+    Loudness,
+}
+
+impl SbcConfiguration {
+    /// Parse SBC capabilities from A2DP capabilities array
+    pub fn from_capabilities(caps: &[u8]) -> Result<Self> {
+        if caps.len() < 4 {
+            anyhow::bail!("Invalid SBC capabilities length");
+        }
+
+        // Parse sampling frequency (prefer highest quality)
+        let sampling_frequency = if caps[0] & SBC_SAMPLING_FREQ_48000 != 0 {
+            48000
+        } else if caps[0] & SBC_SAMPLING_FREQ_44100 != 0 {
+            44100
+        } else if caps[0] & SBC_SAMPLING_FREQ_32000 != 0 {
+            32000
+        } else if caps[0] & SBC_SAMPLING_FREQ_16000 != 0 {
+            16000
+        } else {
+            anyhow::bail!("No valid sampling frequency in capabilities");
+        };
+
+        // Parse channel mode (prefer joint stereo)
+        let channel_mode = if caps[0] & SBC_CHANNEL_MODE_JOINT_STEREO != 0 {
+            ChannelMode::JointStereo
+        } else if caps[0] & SBC_CHANNEL_MODE_STEREO != 0 {
+            ChannelMode::Stereo
+        } else if caps[0] & SBC_CHANNEL_MODE_DUAL_CHANNEL != 0 {
+            ChannelMode::DualChannel
+        } else if caps[0] & SBC_CHANNEL_MODE_MONO != 0 {
+            ChannelMode::Mono
+        } else {
+            anyhow::bail!("No valid channel mode in capabilities");
+        };
+
+        // Parse block length (prefer 16)
+        let block_length = if caps[1] & SBC_BLOCK_LENGTH_16 != 0 {
+            16
+        } else if caps[1] & SBC_BLOCK_LENGTH_12 != 0 {
+            12
+        } else if caps[1] & SBC_BLOCK_LENGTH_8 != 0 {
+            8
+        } else if caps[1] & SBC_BLOCK_LENGTH_4 != 0 {
+            4
+        } else {
+            anyhow::bail!("No valid block length in capabilities");
+        };
+
+        // Parse subbands (prefer 8)
+        let subbands = if caps[1] & SBC_SUBBANDS_8 != 0 {
+            8
+        } else if caps[1] & SBC_SUBBANDS_4 != 0 {
+            4
+        } else {
+            anyhow::bail!("No valid subbands in capabilities");
+        };
+
+        // Parse allocation method (prefer loudness)
+        let allocation_method = if caps[1] & SBC_ALLOCATION_LOUDNESS != 0 {
+            AllocationMethod::Loudness
+        } else if caps[1] & SBC_ALLOCATION_SNR != 0 {
+            AllocationMethod::SNR
+        } else {
+            anyhow::bail!("No valid allocation method in capabilities");
+        };
+
+        let min_bitpool = caps[2];
+        let max_bitpool = caps[3];
+
+        Ok(SbcConfiguration {
+            sampling_frequency,
+            channel_mode,
+            block_length,
+            subbands,
+            allocation_method,
+            min_bitpool,
+            max_bitpool,
+        })
+    }
+
+    /// Convert configuration to capabilities array for A2DP
+    pub fn to_capabilities(&self) -> Vec<u8> {
+        let mut caps = vec![0u8; 4];
+
+        // Set sampling frequency
+        caps[0] |= match self.sampling_frequency {
+            16000 => SBC_SAMPLING_FREQ_16000,
+            32000 => SBC_SAMPLING_FREQ_32000,
+            44100 => SBC_SAMPLING_FREQ_44100,
+            48000 => SBC_SAMPLING_FREQ_48000,
+            _ => SBC_SAMPLING_FREQ_44100,
+        };
+
+        // Set channel mode
+        caps[0] |= match self.channel_mode {
+            ChannelMode::Mono => SBC_CHANNEL_MODE_MONO,
+            ChannelMode::DualChannel => SBC_CHANNEL_MODE_DUAL_CHANNEL,
+            ChannelMode::Stereo => SBC_CHANNEL_MODE_STEREO,
+            ChannelMode::JointStereo => SBC_CHANNEL_MODE_JOINT_STEREO,
+        };
+
+        // Set block length
+        caps[1] |= match self.block_length {
+            4 => SBC_BLOCK_LENGTH_4,
+            8 => SBC_BLOCK_LENGTH_8,
+            12 => SBC_BLOCK_LENGTH_12,
+            16 => SBC_BLOCK_LENGTH_16,
+            _ => SBC_BLOCK_LENGTH_16,
+        };
+
+        // Set subbands
+        caps[1] |= match self.subbands {
+            4 => SBC_SUBBANDS_4,
+            8 => SBC_SUBBANDS_8,
+            _ => SBC_SUBBANDS_8,
+        };
+
+        // Set allocation method
+        caps[1] |= match self.allocation_method {
+            AllocationMethod::SNR => SBC_ALLOCATION_SNR,
+            AllocationMethod::Loudness => SBC_ALLOCATION_LOUDNESS,
+        };
+
+        caps[2] = self.min_bitpool;
+        caps[3] = self.max_bitpool;
+
+        caps
+    }
+
+    /// Get default high-quality SBC capabilities for sink
+    pub fn default_sink_capabilities() -> Vec<u8> {
+        vec![
+            // Support all sampling frequencies and channel modes
+            SBC_SAMPLING_FREQ_16000
+                | SBC_SAMPLING_FREQ_32000
+                | SBC_SAMPLING_FREQ_44100
+                | SBC_SAMPLING_FREQ_48000
+                | SBC_CHANNEL_MODE_MONO
+                | SBC_CHANNEL_MODE_DUAL_CHANNEL
+                | SBC_CHANNEL_MODE_STEREO
+                | SBC_CHANNEL_MODE_JOINT_STEREO,
+            // Support all block lengths, subbands, and allocation methods
+            SBC_BLOCK_LENGTH_4
+                | SBC_BLOCK_LENGTH_8
+                | SBC_BLOCK_LENGTH_12
+                | SBC_BLOCK_LENGTH_16
+                | SBC_SUBBANDS_4
+                | SBC_SUBBANDS_8
+                | SBC_ALLOCATION_SNR
+                | SBC_ALLOCATION_LOUDNESS,
+            2,   // Min bitpool
+            250, // Max bitpool
+        ]
+    }
+
+    pub fn channels(&self) -> u16 {
+        match self.channel_mode {
+            ChannelMode::Mono => 1,
+            _ => 2,
+        }
+    }
+}
