@@ -15,30 +15,21 @@ A Rust command-line application that emulates an A2DP Bluetooth headset to recor
 
 ### System Dependencies
 
-You need BlueZ 5.x and D-Bus development libraries installed on your Linux system:
+You need BlueZ 5.x, D-Bus development libraries, and FFmpeg installed on your Linux system:
 
 ```bash
 # Debian/Ubuntu
-sudo apt-get install bluez libbluetooth-dev libdbus-1-dev pkg-config
+sudo apt-get install bluez libbluetooth-dev libdbus-1-dev pkg-config \
+                     libavcodec-dev libavformat-dev libavutil-dev \
+                     libavfilter-dev libswscale-dev libswresample-dev \
+                     clang
 
 # Fedora/RHEL
-sudo dnf install bluez bluez-libs-devel dbus-devel pkgconfig
+sudo dnf install bluez bluez-libs-devel dbus-devel pkgconfig \
+                 ffmpeg-devel clang
 
 # Arch Linux
-sudo pacman -S bluez dbus
-```
-
-For MP3 encoding support (optional):
-
-```bash
-# Debian/Ubuntu
-sudo apt-get install libmp3lame-dev
-
-# Fedora/RHEL
-sudo dnf install lame-devel
-
-# Arch Linux
-sudo pacman -S lame
+sudo pacman -S bluez dbus ffmpeg clang
 ```
 
 ### Bluetooth Setup
@@ -87,9 +78,6 @@ Start the recorder with default settings:
 ```bash
 # Specify output directory
 ./target/release/bluerec --output ~/Music/recordings
-
-# Enable MP3 compression (requires mp3 feature)
-./target/release/bluerec --compress
 
 # Use a specific Bluetooth adapter
 ./target/release/bluerec --adapter hci0
@@ -208,13 +196,22 @@ default-agent
 
 ### SBC Decoding
 
-The current implementation includes a placeholder SBC decoder. For production use, you should integrate a proper SBC decoding library such as:
+The application uses **FFmpeg's libavcodec** for SBC decoding. This provides high-quality, well-tested SBC decoding with support for various sample formats and channel configurations.
 
-- **libsbc**: Official BlueZ SBC implementation
-- **FFmpeg**: Can decode SBC via libavcodec
-- **sbc-rs**: Rust bindings to libsbc
+**Requirements:**
+- FFmpeg must be installed with SBC codec support
+- Most standard FFmpeg builds include SBC support
+- The decoder automatically handles sample format conversion to 16-bit PCM
 
-To add full SBC support, implement the decode function in `src/codec.rs` using FFI to libsbc or similar.
+To verify FFmpeg has SBC support:
+```bash
+ffmpeg -codecs | grep sbc
+```
+
+You should see output like:
+```
+DEAIL. sbc                  SBC (low-complexity subband codec)
+```
 
 ### D-Bus Interface
 

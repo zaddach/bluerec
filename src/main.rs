@@ -1,20 +1,31 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use dbus::arg::RefArg;
+use dbus::channel::MatchingReceiver;
+use dbus::message::{MatchRule, Message};
+use dbus::nonblock::stdintf::org_freedesktop_dbus::Properties;
+use dbus::nonblock::SyncConnection;
 use dbus::Path;
 use dbus_tokio::connection;
-use log::info;
+use log::{debug, error, info, warn};
+use std::collections::HashMap;
 use std::fs;
+use std::os::unix::io::FromRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::time;
 
 mod a2dp;
+mod agent;
 mod avrcp;
 mod codec;
 mod media_endpoint;
 mod recorder;
 
+use agent::BluetoothAgent;
+use codec::SbcDecoder;
 use media_endpoint::MediaEndpointHandler;
 use recorder::AudioRecorder;
 
@@ -29,10 +40,6 @@ struct Args {
     /// Bluetooth device name to advertise
     #[arg(short, long, default_value = "BlueRec A2DP Sink")]
     name: String,
-
-    /// Compress recorded audio to MP3 format (requires 'mp3' feature)
-    #[arg(short, long)]
-    compress: bool,
 
     /// Enable verbose debug logging
     #[arg(short, long)]
@@ -54,7 +61,6 @@ async fn main() -> Result<()> {
 
     info!("BlueRec A2DP Bluetooth Audio Recorder starting...");
     info!("Output directory: {}", args.output.display());
-    info!("Compress to MP3: {}", args.compress);
 
     // Create output directory if it doesn't exist
     fs::create_dir_all(&args.output)
@@ -71,29 +77,420 @@ async fn main() -> Result<()> {
 
     // Create shared state for metadata and recording
     let metadata = Arc::new(Mutex::new(avrcp::TrackMetadata::default()));
-    let recorder = Arc::new(Mutex::new(AudioRecorder::new(
-        args.output.clone(),
-        args.compress,
-    )));
+    let recorder = Arc::new(Mutex::new(AudioRecorder::new(args.output.clone())));
 
     // Create and register MediaEndpoint for A2DP Sink
     let endpoint_path = Path::from(format!("/org/bluez/{}/endpoint/a2dp_sink", args.adapter));
-    let handler = MediaEndpointHandler::new(
+    let handler = Arc::new(MediaEndpointHandler::new(
         conn.clone(),
         endpoint_path.clone(),
         metadata.clone(),
         recorder.clone(),
-    );
+    ));
 
     // Register the MediaEndpoint with BlueZ
     handler.register_endpoint(&args.adapter).await?;
 
     info!("A2DP MediaEndpoint registered successfully");
+    
+    // Create Bluetooth agent for pairing (but don't register yet)
+    let agent = Arc::new(BluetoothAgent::new(conn.clone())?);
+    
+    // Set up message handler for incoming D-Bus method calls FIRST
+    // This must be done before registering the agent so BlueZ can call it
+    let cr = handler.get_crossroads();
+    let agent_cr = agent.get_crossroads();
+    conn.start_receive(
+        MatchRule::new_method_call(),
+        Box::new(move |msg, conn| {
+            // Route message based on path
+            let path = msg.path().map(|p| p.to_string());
+            
+            debug!("Received D-Bus message for path: {:?}", path);
+            
+            if let Some(p) = path {
+                if p.starts_with("/org/bluez/bluerec/agent") {
+                    // Agent message
+                    debug!("Routing to agent handler");
+                    if let Ok(mut agent_guard) = agent_cr.lock() {
+                        agent_guard.handle_message(msg, conn).ok();
+                    }
+                } else {
+                    // MediaEndpoint message
+                    debug!("Routing to media endpoint handler");
+                    if let Ok(mut cr_guard) = cr.lock() {
+                        cr_guard.handle_message(msg, conn).ok();
+                    }
+                }
+            }
+            true
+        }),
+    );
+
+    info!("D-Bus message handler registered");
+    
+    // Now register the agent with BlueZ (after message handler is ready)
+    agent.register().await?;
+    
+    // Configure Bluetooth adapter
+    configure_bluetooth_adapter(&conn, &args.adapter, &args.name).await?;
+    
+    // Monitor for transport property changes
+    let handler_clone = handler.clone();
+    let metadata_clone = metadata.clone();
+    let recorder_clone = recorder.clone();
+    let conn_clone = conn.clone();
+    
+    tokio::spawn(async move {
+        if let Err(e) = monitor_transport_state(
+            handler_clone,
+            metadata_clone,
+            recorder_clone,
+            conn_clone,
+        )
+        .await
+        {
+            error!("Transport monitoring error: {}", e);
+        }
+    });
+    
+    // Monitor for AVRCP metadata changes
+    let metadata_clone2 = metadata.clone();
+    let conn_clone2 = conn.clone();
+    
+    tokio::spawn(async move {
+        if let Err(e) = monitor_avrcp_metadata(metadata_clone2, conn_clone2).await {
+            error!("AVRCP monitoring error: {}", e);
+        }
+    });
+
     info!("Waiting for Bluetooth connections...");
 
     // Keep the application running
     loop {
         time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Monitor MediaTransport1 state changes and handle streaming
+async fn monitor_transport_state(
+    handler: Arc<MediaEndpointHandler>,
+    metadata: Arc<Mutex<avrcp::TrackMetadata>>,
+    recorder: Arc<Mutex<AudioRecorder>>,
+    conn: Arc<SyncConnection>,
+) -> Result<()> {
+    info!("Starting transport state monitor");
+
+    // Set up signal match for PropertyChanged on MediaTransport1
+    let match_rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
+    
+    conn.add_match(match_rule)
+        .await
+        .context("Failed to add D-Bus match rule")?;
+
+    let mut streaming = false;
+
+    loop {
+        time::sleep(Duration::from_millis(500)).await;
+
+        // Check if we have a transport path
+        let transport_path = match handler.get_transport_path() {
+            Some(path) => path,
+            None => {
+                if streaming {
+                    info!("Transport lost, stopping stream");
+                    streaming = false;
+                    
+                    if let Ok(mut rec) = recorder.lock() {
+                        let _ = rec.stop_recording();
+                    }
+                }
+                continue;
+            }
+        };
+
+        // Get transport state
+        let proxy = dbus::nonblock::Proxy::new(
+            "org.bluez",
+            transport_path.clone(),
+            Duration::from_secs(2),
+            conn.clone(),
+        );
+
+        let state_result: Result<String, _> = proxy
+            .get("org.bluez.MediaTransport1", "State")
+            .await;
+
+        match state_result {
+            Ok(state) => {
+                debug!("Transport state: {}", state);
+
+                if state == "active" && !streaming {
+                    info!("Transport became active - starting audio stream");
+                    
+                    // Acquire transport
+                    match handler.acquire_transport().await {
+                        Ok((fd, mtu)) => {
+                            info!("Acquired transport: fd={}, mtu={}", fd, mtu);
+                            streaming = true;
+
+                            // Start recording with metadata filename
+                            let filename = if let Ok(meta) = metadata.lock() {
+                                Some(meta.to_filename("recording"))
+                            } else {
+                                None
+                            };
+
+                            if let Ok(mut rec) = recorder.lock() {
+                                if let Err(e) = rec.start_recording(filename) {
+                                    error!("Failed to start recording: {}", e);
+                                    streaming = false;
+                                    continue;
+                                }
+                            }
+
+                            // Spawn audio streaming task
+                            let fd_copy = fd;
+                            let recorder_clone = recorder.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = stream_audio(fd_copy, recorder_clone).await {
+                                    error!("Audio streaming error: {}", e);
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!("Failed to acquire transport: {}", e);
+                        }
+                    }
+                } else if state != "active" && streaming {
+                    info!("Transport no longer active - stopping stream");
+                    streaming = false;
+
+                    if let Ok(mut rec) = recorder.lock() {
+                        if let Err(e) = rec.stop_recording() {
+                            error!("Failed to stop recording: {}", e);
+                        }
+                    }
+
+                    let _ = handler.release_transport().await;
+                }
+            }
+            Err(e) => {
+                debug!("Could not get transport state: {}", e);
+            }
+        }
+    }
+}
+
+/// Stream audio data from the transport file descriptor
+async fn stream_audio(
+    fd: i32,
+    recorder: Arc<Mutex<AudioRecorder>>,
+) -> Result<()> {
+    info!("Starting audio streaming from fd {}", fd);
+
+    // Create decoder
+    let mut decoder = SbcDecoder::new()
+        .context("Failed to create SBC decoder")?;
+
+    // Convert raw fd to tokio async file
+    let mut file = unsafe {
+        tokio::fs::File::from_raw_fd(fd)
+    };
+
+    let mut buffer = vec![0u8; 4096];
+    let mut total_bytes = 0;
+
+    loop {
+        match file.read(&mut buffer).await {
+            Ok(0) => {
+                info!("End of stream reached (total {} bytes)", total_bytes);
+                break;
+            }
+            Ok(n) => {
+                total_bytes += n;
+                debug!("Read {} bytes from transport", n);
+
+                // Decode SBC data
+                match decoder.decode(&buffer[..n]) {
+                    Ok(samples) => {
+                        debug!("Decoded {} samples", samples.len());
+                        
+                        // Write to recorder
+                        if let Ok(mut rec) = recorder.lock() {
+                            if let Err(e) = rec.write_samples(&samples) {
+                                error!("Failed to write samples: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("SBC decode error: {}", e);
+                        // Continue on decode errors - might be partial frames
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Read error from transport: {}", e);
+                break;
+            }
+        }
+    }
+
+    // Flush any remaining samples
+    match decoder.flush() {
+        Ok(samples) if !samples.is_empty() => {
+            info!("Flushed {} remaining samples", samples.len());
+            if let Ok(mut rec) = recorder.lock() {
+                let _ = rec.write_samples(&samples);
+            }
+        }
+        _ => {}
+    }
+
+    info!("Audio streaming stopped");
+    Ok(())
+}
+
+/// Monitor AVRCP metadata changes from MediaPlayer1
+async fn monitor_avrcp_metadata(
+    metadata: Arc<Mutex<avrcp::TrackMetadata>>,
+    conn: Arc<SyncConnection>,
+) -> Result<()> {
+    info!("Starting AVRCP metadata monitor");
+
+    // Match rule for PropertiesChanged on MediaPlayer1
+    let match_rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
+        .with_interface("org.bluez.MediaPlayer1");
+    
+    let _match_token = conn.add_match(match_rule)
+        .await
+        .context("Failed to add AVRCP match rule")?;
+
+    // Set up message stream
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    
+    conn.start_receive(
+        MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged"),
+        Box::new(move |msg: Message, _conn| {
+            // Filter for MediaPlayer1 messages
+            if let Some(interface) = msg.interface() {
+                if interface.to_string() == "org.bluez.MediaPlayer1" {
+                    let _ = msg_tx.send(msg);
+                }
+            }
+            true
+        }),
+    );
+
+    info!("AVRCP metadata monitoring active");
+
+    // Process incoming signals
+    while let Some(msg) = msg_rx.recv().await {
+        debug!("Received AVRCP property change signal");
+        
+        // Parse PropertiesChanged signal
+        // Format: PropertiesChanged(interface_name, changed_properties, invalidated_properties)
+        let read_result: Result<(
+            String,
+            HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>>,
+            Vec<String>,
+        ), _> = msg.read3();
+        
+        if let Ok((_, changed_props, _)) = read_result {
+            debug!("Changed properties: {:?}", changed_props.keys());
+            
+            // Look for Track property which contains metadata
+            if let Some(track_variant) = changed_props.get("Track") {
+                if let Some(track_dict) = track_variant.0.as_iter() {
+                    // Track is a dictionary of metadata properties
+                    let mut track_map: HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>> = HashMap::new();
+                    
+                    let items: Vec<&dyn RefArg> = track_dict.collect();
+                    let mut i = 0;
+                    while i + 1 < items.len() {
+                        if let Some(key) = items[i].as_str() {
+                            if let Some(value) = items.get(i + 1) {
+                                track_map.insert(
+                                    key.to_string(),
+                                    dbus::arg::Variant(value.box_clone()),
+                                );
+                            }
+                        }
+                        i += 2;
+                    }
+                    
+                    if !track_map.is_empty() {
+                        info!("Received AVRCP track metadata");
+                        if let Ok(mut meta) = metadata.lock() {
+                            meta.update_from_dbus(&track_map);
+                        }
+                    }
+                }
+            }
+            
+            // Also check for direct property updates (some implementations may use this)
+            if changed_props.contains_key("Title") 
+                || changed_props.contains_key("Artist") 
+                || changed_props.contains_key("Album") {
+                info!("Received AVRCP metadata update");
+                if let Ok(mut meta) = metadata.lock() {
+                    meta.update_from_dbus(&changed_props);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Configure the Bluetooth adapter to be discoverable and pairable with the specified name
+async fn configure_bluetooth_adapter(
+    conn: &Arc<SyncConnection>,
+    adapter: &str,
+    name: &str,
+) -> Result<()> {
+    info!("Configuring Bluetooth adapter {}", adapter);
+    
+    let adapter_path = format!("/org/bluez/{}", adapter);
+    let proxy = dbus::nonblock::Proxy::new(
+        "org.bluez",
+        adapter_path,
+        Duration::from_secs(5),
+        conn.clone(),
+    );
+    
+    // Set the alias (display name)
+    info!("Setting Bluetooth name to: {}", name);
+    proxy.set("org.bluez.Adapter1", "Alias", name)
+        .await
+        .context("Failed to set Bluetooth adapter name")?;
+    
+    // Make discoverable
+    info!("Making Bluetooth adapter discoverable");
+    proxy.set("org.bluez.Adapter1", "Discoverable", true)
+        .await
+        .context("Failed to make adapter discoverable")?;
+    
+    // Make pairable
+    info!("Making Bluetooth adapter pairable");
+    proxy.set("org.bluez.Adapter1", "Pairable", true)
+        .await
+        .context("Failed to make adapter pairable")?;
+    
+    // Set discoverable timeout to 0 (always discoverable)
+    proxy.set("org.bluez.Adapter1", "DiscoverableTimeout", 0u32)
+        .await
+        .context("Failed to set discoverable timeout")?;
+    
+    // Set pairable timeout to 0 (always pairable)
+    proxy.set("org.bluez.Adapter1", "PairableTimeout", 0u32)
+        .await
+        .context("Failed to set pairable timeout")?;
+    
+    info!("Bluetooth adapter configured successfully");
+    info!("Device '{}' is now visible and pairable", name);
+    
+    Ok(())
 }
 

@@ -3,17 +3,17 @@ use anyhow::{Context, Result};
 use hound::{WavSpec, WavWriter};
 use log::{debug, info, warn};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::SbcDecoder;
+pub use crate::codec::SbcDecoder;
 
 pub struct AudioRecorder {
     output_dir: PathBuf,
-    compress_mp3: bool,
     current_recording: Option<Recording>,
     sample_rate: u32,
     channels: u16,
+    recording_counter: u32,
 }
 
 struct Recording {
@@ -24,13 +24,13 @@ struct Recording {
 }
 
 impl AudioRecorder {
-    pub fn new(output_dir: PathBuf, compress_mp3: bool) -> Self {
+    pub fn new(output_dir: PathBuf) -> Self {
         Self {
             output_dir,
-            compress_mp3,
             current_recording: None,
             sample_rate: 44100,
             channels: 2,
+            recording_counter: 0,
         }
     }
 
@@ -44,26 +44,27 @@ impl AudioRecorder {
     }
 
     /// Start a new recording
-    pub fn start_recording(&mut self, filename: &str) -> Result<()> {
+    pub fn start_recording(&mut self, filename: Option<String>) -> Result<()> {
         // Stop any existing recording
         if self.current_recording.is_some() {
             self.stop_recording()?;
         }
 
         // Create filename with timestamp if not unique
-        let _timestamp = SystemTime::now()
+        let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
-        let temp_filename = format!("{}.temp.wav", filename);
+        // Increment recording counter
+        self.recording_counter += 1;
+
+        let base_name = filename.unwrap_or_else(|| format!("recording_{}", timestamp));
+        let numbered_name = format!("{:03}_{}", self.recording_counter, base_name);
+        let temp_filename = format!("{}.temp.wav", numbered_name);
         let temp_path = self.output_dir.join(&temp_filename);
 
-        let final_filename = if self.compress_mp3 {
-            format!("{}.mp3", filename)
-        } else {
-            format!("{}.wav", filename)
-        };
+        let final_filename = format!("{}.wav", numbered_name);
         let final_path = self.output_dir.join(&final_filename);
 
         info!("Starting recording: {}", final_path.display());
@@ -128,32 +129,9 @@ impl AudioRecorder {
                 .finalize()
                 .context("Failed to finalize WAV file")?;
 
-            // If MP3 compression is enabled, convert to MP3
-            if self.compress_mp3 {
-                info!("Compressing to MP3...");
-                match self.compress_to_mp3(&recording.temp_path, &recording.final_path) {
-                    Ok(_) => {
-                        info!("Successfully compressed to MP3");
-                        // Remove temporary WAV file
-                        std::fs::remove_file(&recording.temp_path)
-                            .unwrap_or_else(|e| {
-                                warn!("Failed to remove temp file: {}", e);
-                            });
-                    }
-                    Err(e) => {
-                        warn!("Failed to compress to MP3: {}", e);
-                        warn!("Keeping WAV file instead");
-                        // Move temp WAV to final location with .wav extension
-                        let wav_path = recording.final_path.with_extension("wav");
-                        std::fs::rename(&recording.temp_path, &wav_path)
-                            .context("Failed to rename temp WAV file")?;
-                    }
-                }
-            } else {
-                // Just rename temp file to final location
-                std::fs::rename(&recording.temp_path, &recording.final_path)
-                    .context("Failed to rename recording file")?;
-            }
+            // Rename temp file to final location
+            std::fs::rename(&recording.temp_path, &recording.final_path)
+                .context("Failed to rename recording file")?;
 
             info!("Recording saved: {}", recording.final_path.display());
         }
@@ -161,43 +139,9 @@ impl AudioRecorder {
         Ok(())
     }
 
-    /// Compress a WAV file to MP3
-    #[cfg(feature = "mp3")]
-    fn compress_to_mp3(&self, wav_path: &Path, mp3_path: &Path) -> Result<()> {
-        use hound::WavReader;
-
-        // Read WAV file
-        let mut reader = WavReader::open(wav_path)
-            .context("Failed to open WAV file for MP3 conversion")?;
-
-        let spec = reader.spec();
-        let samples: Vec<i16> = reader
-            .samples::<i16>()
-            .collect::<Result<Vec<_>, _>>()
-            .context("Failed to read WAV samples")?;
-
-        // Create MP3 encoder
-        let mut encoder = Mp3Encoder::new(
-            spec.sample_rate,
-            spec.channels as u8,
-            192, // 192 kbps bitrate
-        )?;
-
-        // Encode to MP3
-        encoder.encode_file(&samples, spec.channels, mp3_path)?;
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "mp3"))]
-    fn compress_to_mp3(&self, _wav_path: &Path, _mp3_path: &Path) -> Result<()> {
-        anyhow::bail!("MP3 compression not enabled. Compile with --features mp3");
-    }
-
     /// Process incoming SBC data
-    pub fn process_sbc_data(&mut self, sbc_data: &[u8]) -> Result<()> {
+    pub fn process_sbc_data(&mut self, sbc_data: &[u8], decoder: &mut SbcDecoder) -> Result<()> {
         // Decode SBC to PCM
-        let mut decoder = SbcDecoder::new();
         let pcm_samples = decoder.decode(sbc_data)?;
 
         // Write to current recording

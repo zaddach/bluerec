@@ -1,134 +1,167 @@
 /// Audio codec handling (SBC decoding, optional MP3 encoding)
-use anyhow::Result;
-use log::warn;
+use anyhow::{Context, Result};
+use ffmpeg_next as ffmpeg;
+use ffmpeg_next::codec;
+use ffmpeg_next::util::frame::audio::Audio;
+use log::{debug, info, warn};
 
-/// SBC decoder wrapper
+/// SBC decoder using FFmpeg's libavcodec
 pub struct SbcDecoder {
-    // Note: The 'sbc' crate provides basic SBC functionality
-    // For full decoding, you might need to use FFI to libsbc
+    decoder: ffmpeg::decoder::Audio,
+    frame_buffer: Vec<i16>,
 }
 
 impl SbcDecoder {
-    pub fn new() -> Self {
-        SbcDecoder {}
+    /// Create a new SBC decoder
+    pub fn new() -> Result<Self> {
+        // Initialize FFmpeg
+        ffmpeg::init().context("Failed to initialize FFmpeg")?;
+        
+        // Find SBC codec
+        let _codec = ffmpeg::codec::decoder::find_by_name("sbc")
+            .or_else(|| ffmpeg::codec::decoder::find(codec::Id::SBC))
+            .context("SBC codec not found in FFmpeg - ensure FFmpeg was compiled with SBC support")?;
+        
+        // Create decoder context
+        let context = codec::context::Context::new();
+        let decoder = context.decoder().audio()
+            .context("Failed to create audio decoder context")?;
+        
+        info!("SBC decoder initialized using FFmpeg libavcodec");
+        
+        Ok(SbcDecoder {
+            decoder,
+            frame_buffer: Vec::new(),
+        })
     }
 
     /// Decode SBC audio data to PCM
     /// Returns PCM samples as i16
-    pub fn decode(&mut self, _sbc_data: &[u8]) -> Result<Vec<i16>> {
-        // This is a simplified implementation
-        // In a real application, you would use the SBC codec library
-        // to decode the SBC frames to PCM data
-        
-        // For now, we'll return an empty vector as a placeholder
-        // You'll need to implement proper SBC decoding using libsbc or similar
-        
-        warn!("SBC decoding not fully implemented - using passthrough");
-        
-        // Placeholder: In a real implementation, this would:
-        // 1. Parse SBC frames from the input data
-        // 2. Decode each frame to PCM samples
-        // 3. Return the decoded PCM data
-        
-        Ok(Vec::new())
-    }
-}
-
-#[cfg(feature = "mp3")]
-pub mod mp3 {
-    use super::*;
-    use lame::Lame;
-    use std::fs::File;
-    use std::io::Write;
-    use std::path::Path;
-
-    pub struct Mp3Encoder {
-        lame: Lame,
-    }
-
-    impl Mp3Encoder {
-        pub fn new(sample_rate: u32, channels: u8, bitrate: u32) -> Result<Self> {
-            let mut lame = Lame::new().context("Failed to initialize LAME encoder")?;
-            
-            lame.set_sample_rate(sample_rate)
-                .context("Failed to set sample rate")?;
-            lame.set_channels(channels)
-                .context("Failed to set channels")?;
-            lame.set_quality(2) // 0=best, 9=worst
-                .context("Failed to set quality")?;
-            lame.set_bitrate(bitrate as i32)
-                .context("Failed to set bitrate")?;
-            
-            lame.init_params()
-                .context("Failed to initialize LAME parameters")?;
-
-            Ok(Mp3Encoder { lame })
+    pub fn decode(&mut self, sbc_data: &[u8]) -> Result<Vec<i16>> {
+        if sbc_data.is_empty() {
+            return Ok(Vec::new());
         }
 
-        pub fn encode_file(
-            &mut self,
-            pcm_data: &[i16],
-            channels: u16,
-            output_path: &Path,
-        ) -> Result<()> {
-            let mut output = File::create(output_path)
-                .context("Failed to create MP3 output file")?;
+        debug!("Decoding {} bytes of SBC data", sbc_data.len());
 
-            // Encode PCM to MP3
-            let mut mp3_buffer = vec![0u8; pcm_data.len() * 5 / 4 + 7200];
-            
-            let encoded_size = if channels == 1 {
-                self.lame
-                    .encode(pcm_data, pcm_data, &mut mp3_buffer)
-                    .context("Failed to encode MP3")?
-            } else {
-                // Interleaved stereo
-                let left: Vec<i16> = pcm_data.iter().step_by(2).copied().collect();
-                let right: Vec<i16> = pcm_data.iter().skip(1).step_by(2).copied().collect();
-                
-                self.lame
-                    .encode(&left, &right, &mut mp3_buffer)
-                    .context("Failed to encode MP3")?
-            };
+        // Create a packet from the input data
+        let packet = ffmpeg::codec::packet::Packet::copy(sbc_data);
+        
+        let mut samples = Vec::new();
 
-            output.write_all(&mp3_buffer[..encoded_size])
-                .context("Failed to write MP3 data")?;
+        // Send packet to decoder
+        self.decoder.send_packet(&packet)
+            .context("Failed to send packet to SBC decoder")?;
 
-            // Flush remaining data
-            let mut flush_buffer = vec![0u8; 7200];
-            let flushed_size = self.lame
-                .flush(&mut flush_buffer)
-                .context("Failed to flush MP3 encoder")?;
-            
-            if flushed_size > 0 {
-                output.write_all(&flush_buffer[..flushed_size])
-                    .context("Failed to write flushed MP3 data")?;
+        // Receive decoded frames
+        let mut decoded_frame = Audio::empty();
+        while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
+            // Extract PCM samples from the frame
+            samples.extend(self.extract_samples(&decoded_frame)?);
+        }
+
+        if !samples.is_empty() {
+            debug!("Decoded {} PCM samples from SBC data", samples.len());
+        }
+
+        Ok(samples)
+    }
+
+    /// Extract i16 PCM samples from an audio frame
+    fn extract_samples(&self, frame: &Audio) -> Result<Vec<i16>> {
+        let mut samples = Vec::new();
+        
+        // Get frame parameters
+        let channels = frame.channels() as usize;
+        let num_samples = frame.samples();
+        let format = frame.format();
+
+        debug!("Frame: {} samples, {} channels, format: {:?}", 
+               num_samples, channels, format);
+
+        // Handle different sample formats
+        match format {
+            ffmpeg::format::Sample::I16(sample_type) => {
+                // Interleaved i16 - direct copy
+                if sample_type == ffmpeg::format::sample::Type::Packed {
+                    let data = frame.data(0);
+                    let sample_count = num_samples * channels;
+                    
+                    for i in 0..sample_count {
+                        let offset = i * 2;
+                        if offset + 1 < data.len() {
+                            let sample = i16::from_ne_bytes([data[offset], data[offset + 1]]);
+                            samples.push(sample);
+                        }
+                    }
+                } else {
+                    // Planar i16 - need to interleave channels
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let data = frame.data(ch);
+                            let offset = sample_idx * 2;
+                            if offset + 1 < data.len() {
+                                let sample = i16::from_ne_bytes([data[offset], data[offset + 1]]);
+                                samples.push(sample);
+                            }
+                        }
+                    }
+                }
             }
-
-            Ok(())
+            ffmpeg::format::Sample::F32(sample_type) => {
+                // f32 samples - convert to i16
+                if sample_type == ffmpeg::format::sample::Type::Packed {
+                    let data = frame.data(0);
+                    let sample_count = num_samples * channels;
+                    
+                    for i in 0..sample_count {
+                        let offset = i * 4;
+                        if offset + 3 < data.len() {
+                            let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                            let float_sample = f32::from_ne_bytes(bytes);
+                            let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            samples.push(sample);
+                        }
+                    }
+                } else {
+                    // Planar f32 - need to interleave channels
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let data = frame.data(ch);
+                            let offset = sample_idx * 4;
+                            if offset + 3 < data.len() {
+                                let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                                let float_sample = f32::from_ne_bytes(bytes);
+                                let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                samples.push(sample);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                warn!("Unsupported audio format: {:?}, cannot extract samples", format);
+            }
         }
+
+        Ok(samples)
     }
-}
 
-#[cfg(not(feature = "mp3"))]
-pub mod mp3 {
-    use super::*;
-    use std::path::Path;
-
-    pub struct Mp3Encoder;
-
-    impl Mp3Encoder {
-        pub fn new(_sample_rate: u32, _channels: u8, _bitrate: u32) -> Result<Self> {
-            anyhow::bail!("MP3 encoding not enabled. Compile with --features mp3");
+    /// Flush any remaining frames from the decoder
+    pub fn flush(&mut self) -> Result<Vec<i16>> {
+        debug!("Flushing SBC decoder");
+        
+        // Send flush signal
+        self.decoder.send_eof()
+            .context("Failed to send EOF to decoder")?;
+        
+        let mut samples = Vec::new();
+        let mut decoded_frame = Audio::empty();
+        
+        while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
+            samples.extend(self.extract_samples(&decoded_frame)?);
         }
-
-        pub fn encode_file(
-            &mut self,
-            _pcm_data: &[i16],
-            _channels: u16,
-            _output_path: &Path,
-        ) -> Result<()> {
-            anyhow::bail!("MP3 encoding not enabled. Compile with --features mp3");
-        }
+        
+        Ok(samples)
     }
 }
