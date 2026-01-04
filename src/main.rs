@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use dbus::arg::RefArg;
+use dbus::arg::{PropMap, RefArg};
 use dbus::channel::MatchingReceiver;
 use dbus::message::{MatchRule, Message};
 use dbus::nonblock::stdintf::org_freedesktop_dbus::Properties;
@@ -257,11 +257,23 @@ async fn monitor_transport_state(
                             last_acquire_attempt = None;
 
                             // Start recording with metadata filename
-                            let filename = if let Ok(meta) = metadata.lock() {
-                                Some(meta.to_filename("recording"))
-                            } else {
-                                None
-                            };
+                            // AVRCP metadata often arrives slightly after the stream starts.
+                            // Wait briefly for it so the filename is meaningful.
+                            for _ in 0..10 {
+                                let has_meta = metadata
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|m| m.title.is_some() || m.artist.is_some());
+                                if has_meta {
+                                    break;
+                                }
+                                time::sleep(Duration::from_millis(100)).await;
+                            }
+
+                            let filename = metadata
+                                .lock()
+                                .ok()
+                                .map(|m| m.to_filename("recording"));
 
                             if let Ok(mut rec) = recorder.lock() {
                                 if let Err(e) = rec.start_recording(filename) {
@@ -468,11 +480,12 @@ async fn monitor_avrcp_metadata(
 ) -> Result<()> {
     info!("Starting AVRCP metadata monitor");
 
-    // Match rule for PropertiesChanged on MediaPlayer1
-    let match_rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
-        .with_interface("org.bluez.MediaPlayer1");
+    // PropertiesChanged is emitted on org.freedesktop.DBus.Properties.
+    // The first argument (interface_name) tells us which interface changed.
+    // BlueZ's AVRCP metadata lives under org.bluez.MediaPlayer1.
+    let match_rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
     
-    let _match_token = conn.add_match(match_rule)
+    let _match_token = conn.add_match(match_rule.clone())
         .await
         .context("Failed to add AVRCP match rule")?;
 
@@ -480,71 +493,174 @@ async fn monitor_avrcp_metadata(
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     
     conn.start_receive(
-        MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged"),
+        match_rule,
         Box::new(move |msg: Message, _conn| {
-            // Filter for MediaPlayer1 messages
-            if let Some(interface) = msg.interface() {
-                if interface.to_string() == "org.bluez.MediaPlayer1" {
-                    let _ = msg_tx.send(msg);
-                }
-            }
+            // Forward without parsing here (Message isn't Clone in this dbus crate version).
+            // We'll parse and filter in the processing loop.
+            let _ = msg_tx.send(msg);
             true
         }),
     );
 
     info!("AVRCP metadata monitoring active");
 
+    // Some system D-Bus policies allow method calls to org.bluez but restrict
+    // delivery of org.bluez signals to unprivileged clients.
+    // Polling GetManagedObjects gives us a reliable fallback.
+    let mut poll = time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
     // Process incoming signals
-    while let Some(msg) = msg_rx.recv().await {
-        debug!("Received AVRCP property change signal");
-        
-        // Parse PropertiesChanged signal
-        // Format: PropertiesChanged(interface_name, changed_properties, invalidated_properties)
-        let read_result: Result<(
-            String,
-            HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>>,
-            Vec<String>,
-        ), _> = msg.read3();
-        
-        if let Ok((_, changed_props, _)) = read_result {
-            debug!("Changed properties: {:?}", changed_props.keys());
-            
-            // Look for Track property which contains metadata
-            if let Some(track_variant) = changed_props.get("Track") {
-                if let Some(track_dict) = track_variant.0.as_iter() {
-                    // Track is a dictionary of metadata properties
-                    let mut track_map: HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>> = HashMap::new();
-                    
-                    let items: Vec<&dyn RefArg> = track_dict.collect();
-                    let mut i = 0;
-                    while i + 1 < items.len() {
-                        if let Some(key) = items[i].as_str() {
-                            if let Some(value) = items.get(i + 1) {
-                                track_map.insert(
-                                    key.to_string(),
-                                    dbus::arg::Variant(value.box_clone()),
-                                );
+    loop {
+        tokio::select! {
+            _ = poll.tick() => {
+                if let Err(e) = poll_avrcp_metadata(&metadata, &conn).await {
+                    debug!("AVRCP polling failed: {:#}", e);
+                }
+            }
+            msg = msg_rx.recv() => {
+                let Some(msg) = msg else { break; };
+                debug!("Received AVRCP property change signal");
+
+                // Parse PropertiesChanged signal
+                // Format: PropertiesChanged(interface_name, changed_properties, invalidated_properties)
+                let read_result: Result<(
+                    String,
+                    HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>>,
+                    Vec<String>,
+                ), _> = msg.read3();
+
+                if let Ok((iface_name, changed_props, _)) = read_result {
+                    if iface_name != "org.bluez.MediaPlayer1" && iface_name != "org.bluez.MediaItem1" {
+                        continue;
+                    }
+                    debug!("Changed properties: {:?}", changed_props.keys());
+
+                    // Look for Track property which contains metadata
+                    if let Some(track_variant) = changed_props.get("Track") {
+                        if let Some(track_map) = parse_track_variant(track_variant) {
+                            if !track_map.is_empty() {
+                                info!("Received AVRCP track metadata");
+                                if let Ok(mut meta) = metadata.lock() {
+                                    meta.update_from_dbus(&track_map);
+                                }
                             }
                         }
-                        i += 2;
                     }
-                    
+
+                    // Also check for direct property updates (some implementations may use this)
+                    if changed_props.contains_key("Title")
+                        || changed_props.contains_key("Artist")
+                        || changed_props.contains_key("Album")
+                    {
+                        info!("Received AVRCP metadata update (iface={})", iface_name);
+                        if let Ok(mut meta) = metadata.lock() {
+                            meta.update_from_dbus(&changed_props);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_track_variant(
+    track_variant: &dbus::arg::Variant<Box<dyn RefArg>>,
+) -> Option<HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>>> {
+    // Track is a{sv}.
+    // Unfortunately, depending on where it came from (signal vs GetManagedObjects),
+    // RefArg iteration can present as either:
+    //   - iterator of dict-entry values, each with (key, value)
+    //   - flat iterator alternating key, value
+    let iter = track_variant.0.as_iter()?;
+    let items: Vec<Box<dyn RefArg>> = iter.map(|v| v.box_clone()).collect();
+
+    // Strategy 1: dict-entry objects
+    let mut track_map: HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>> = HashMap::new();
+    for entry in &items {
+        let Some(mut entry_iter) = entry.as_iter() else {
+            continue;
+        };
+        let key = entry_iter.next().and_then(|v| v.as_str());
+        let value = entry_iter.next();
+        if let (Some(key), Some(value)) = (key, value) {
+            track_map.insert(key.to_string(), dbus::arg::Variant(value.box_clone()));
+        }
+    }
+    if !track_map.is_empty() {
+        return Some(track_map);
+    }
+
+    // Strategy 2: alternating key/value
+    let mut track_map: HashMap<String, dbus::arg::Variant<Box<dyn RefArg>>> = HashMap::new();
+    let mut i = 0usize;
+    while i + 1 < items.len() {
+        if let Some(key) = items[i].as_str() {
+            track_map.insert(key.to_string(), dbus::arg::Variant(items[i + 1].box_clone()));
+        }
+        i += 2;
+    }
+    Some(track_map)
+}
+
+async fn poll_avrcp_metadata(
+    metadata: &Arc<Mutex<avrcp::TrackMetadata>>,
+    conn: &Arc<SyncConnection>,
+) -> Result<()> {
+    // BlueZ exposes all objects via ObjectManager, but distros differ on which
+    // path exports the interface. Most commonly it's on '/'.
+    async fn get_managed_objects(
+        conn: &Arc<SyncConnection>,
+        path: &str,
+    ) -> std::result::Result<HashMap<Path<'static>, HashMap<String, PropMap>>, dbus::Error> {
+        let proxy = dbus::nonblock::Proxy::new(
+            "org.bluez",
+            path,
+            Duration::from_secs(2),
+            conn.clone(),
+        );
+        let (managed,): (HashMap<Path<'static>, HashMap<String, PropMap>>,) = proxy
+            .method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ())
+            .await?;
+        Ok(managed)
+    }
+
+    let managed = match get_managed_objects(conn, "/").await {
+        Ok(m) => m,
+        Err(e) => {
+            // If '/' isn't available, try the historical '/org/bluez' path.
+            if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod") {
+                get_managed_objects(conn, "/org/bluez").await.map_err(|e2| {
+                    let name = e2.name().unwrap_or("<unknown>");
+                    anyhow::anyhow!("GetManagedObjects D-Bus error {}: {}", name, e2)
+                })?
+            } else {
+                let name = e.name().unwrap_or("<unknown>");
+                return Err(anyhow::anyhow!("GetManagedObjects D-Bus error {}: {}", name, e));
+            }
+        }
+    };
+
+    for (_path, ifaces) in managed {
+        if let Some(props) = ifaces.get("org.bluez.MediaPlayer1") {
+            if let Some(track_variant) = props.get("Track") {
+                if let Some(track_map) = parse_track_variant(track_variant) {
                     if !track_map.is_empty() {
-                        info!("Received AVRCP track metadata");
                         if let Ok(mut meta) = metadata.lock() {
                             meta.update_from_dbus(&track_map);
                         }
                     }
                 }
             }
-            
-            // Also check for direct property updates (some implementations may use this)
-            if changed_props.contains_key("Title") 
-                || changed_props.contains_key("Artist") 
-                || changed_props.contains_key("Album") {
-                info!("Received AVRCP metadata update");
+        }
+
+        if let Some(props) = ifaces.get("org.bluez.MediaItem1") {
+            // MediaItem1 can carry Title/Artist directly on some devices.
+            if props.contains_key("Title") || props.contains_key("Artist") || props.contains_key("Album") {
                 if let Ok(mut meta) = metadata.lock() {
-                    meta.update_from_dbus(&changed_props);
+                    meta.update_from_dbus(props);
                 }
             }
         }

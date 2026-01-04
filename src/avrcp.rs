@@ -27,18 +27,37 @@ impl TrackMetadata {
                     if let Some(title) = value.0.as_str() {
                         self.title = Some(title.to_string());
                         info!("Track title: {}", title);
+                    } else if let Some(mut it) = value.0.as_iter() {
+                        // Sometimes sent as an array; pick first string.
+                        if let Some(s) = it.next().and_then(|v| v.as_str()) {
+                            self.title = Some(s.to_string());
+                            info!("Track title: {}", s);
+                        }
                     }
                 }
                 "Artist" => {
                     if let Some(artist) = value.0.as_str() {
                         self.artist = Some(artist.to_string());
                         info!("Track artist: {}", artist);
+                    } else if let Some(it) = value.0.as_iter() {
+                        // Some implementations use an array of strings.
+                        let artists: Vec<String> = it.filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                        if !artists.is_empty() {
+                            let joined = artists.join(", ");
+                            self.artist = Some(joined.clone());
+                            info!("Track artist: {}", joined);
+                        }
                     }
                 }
                 "Album" => {
                     if let Some(album) = value.0.as_str() {
                         self.album = Some(album.to_string());
                         debug!("Track album: {}", album);
+                    } else if let Some(mut it) = value.0.as_iter() {
+                        if let Some(s) = it.next().and_then(|v| v.as_str()) {
+                            self.album = Some(s.to_string());
+                            debug!("Track album: {}", s);
+                        }
                     }
                 }
                 "TrackNumber" => {
@@ -57,6 +76,11 @@ impl TrackMetadata {
                     if let Some(genre) = value.0.as_str() {
                         self.genre = Some(genre.to_string());
                         debug!("Track genre: {}", genre);
+                    } else if let Some(mut it) = value.0.as_iter() {
+                        if let Some(s) = it.next().and_then(|v| v.as_str()) {
+                            self.genre = Some(s.to_string());
+                            debug!("Track genre: {}", s);
+                        }
                     }
                 }
                 "Duration" => {
