@@ -277,7 +277,8 @@ impl MediaEndpointHandler {
                     
                     // Stop recording
                     if let Ok(mut recorder) = data.recorder.lock() {
-                        if let Err(e) = recorder.stop_recording() {
+                        let filename = data.metadata.lock().ok().map(|m| m.to_filename("recording"));
+                        if let Err(e) = recorder.stop_recording(filename) {
                             error!("Failed to stop recording: {}", e);
                         }
                     }
@@ -301,7 +302,8 @@ impl MediaEndpointHandler {
                     
                     // Clean up resources
                     if let Ok(mut recorder) = data.recorder.lock() {
-                        if let Err(e) = recorder.stop_recording() {
+                        let filename = data.metadata.lock().ok().map(|m| m.to_filename("recording"));
+                        if let Err(e) = recorder.stop_recording(filename) {
                             error!("Failed to stop recording during release: {}", e);
                         }
                     }

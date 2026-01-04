@@ -164,10 +164,11 @@ async fn main() -> Result<()> {
     
     // Monitor for AVRCP metadata changes
     let metadata_clone2 = metadata.clone();
+    let recorder_clone2 = recorder.clone();
     let conn_clone2 = conn.clone();
     
     tokio::spawn(async move {
-        if let Err(e) = monitor_avrcp_metadata(metadata_clone2, conn_clone2).await {
+        if let Err(e) = monitor_avrcp_metadata(metadata_clone2, recorder_clone2, conn_clone2).await {
             error!("AVRCP monitoring error: {}", e);
         }
     });
@@ -211,7 +212,8 @@ async fn monitor_transport_state(
                     streaming = false;
                     
                     if let Ok(mut rec) = recorder.lock() {
-                        let _ = rec.stop_recording();
+                        let filename = metadata.lock().ok().map(|m| m.to_filename("recording"));
+                        let _ = rec.stop_recording(filename);
                     }
                 }
                 continue;
@@ -305,7 +307,8 @@ async fn monitor_transport_state(
                     streaming = false;
 
                     if let Ok(mut rec) = recorder.lock() {
-                        if let Err(e) = rec.stop_recording() {
+                        let filename = metadata.lock().ok().map(|m| m.to_filename("recording"));
+                        if let Err(e) = rec.stop_recording(filename) {
                             error!("Failed to stop recording: {}", e);
                         }
                     }
@@ -494,6 +497,7 @@ async fn stream_audio(
 /// Monitor AVRCP metadata changes from MediaPlayer1
 async fn monitor_avrcp_metadata(
     metadata: Arc<Mutex<avrcp::TrackMetadata>>,
+    recorder: Arc<Mutex<AudioRecorder>>,
     conn: Arc<SyncConnection>,
 ) -> Result<()> {
     info!("Starting AVRCP metadata monitor");
@@ -528,12 +532,63 @@ async fn monitor_avrcp_metadata(
     let mut poll = time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
+    fn should_split_recording(old: &avrcp::TrackMetadata, new: &avrcp::TrackMetadata) -> bool {
+        // Avoid splitting on initial metadata population (None -> Some).
+        if let (Some(old_title), Some(new_title)) = (&old.title, &new.title) {
+            if old_title != new_title {
+                return true;
+            }
+        }
+
+        // Fallback: if title isn't available at all, split on track number changes.
+        if old.title.is_none() && new.title.is_none() {
+            if let (Some(old_num), Some(new_num)) = (old.track_number, new.track_number) {
+                if old_num != new_num {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    fn maybe_split(
+        recorder: &Arc<Mutex<AudioRecorder>>,
+        old: avrcp::TrackMetadata,
+        new: avrcp::TrackMetadata,
+    ) {
+        if !should_split_recording(&old, &new) {
+            return;
+        }
+
+        let Ok(mut rec) = recorder.lock() else {
+            return;
+        };
+        if !rec.is_recording() {
+            return;
+        }
+
+        let prev_name = Some(old.to_filename("recording"));
+        let new_name = Some(new.to_filename("recording"));
+        info!("Track changed; splitting recording: {:?} -> {:?}", prev_name, new_name);
+
+        if let Err(e) = rec.stop_recording(prev_name) {
+            error!("Failed to stop recording on track change: {}", e);
+            return;
+        }
+        if let Err(e) = rec.start_recording(new_name) {
+            error!("Failed to start new recording on track change: {}", e);
+        }
+    }
+
     // Process incoming signals
     loop {
         tokio::select! {
             _ = poll.tick() => {
-                if let Err(e) = poll_avrcp_metadata(&metadata, &conn).await {
-                    debug!("AVRCP polling failed: {:#}", e);
+                match poll_avrcp_metadata(&metadata, &conn).await {
+                    Ok(Some((old, new))) => maybe_split(&recorder, old, new),
+                    Ok(None) => {}
+                    Err(e) => debug!("AVRCP polling failed: {:#}", e),
                 }
             }
             msg = msg_rx.recv() => {
@@ -553,6 +608,9 @@ async fn monitor_avrcp_metadata(
                         continue;
                     }
                     debug!("Changed properties: {:?}", changed_props.keys());
+
+                    // Snapshot before applying updates so we can detect track transitions.
+                    let old_meta = metadata.lock().ok().map(|m| m.clone());
 
                     // Look for Track property which contains metadata
                     if let Some(track_variant) = changed_props.get("Track") {
@@ -574,6 +632,14 @@ async fn monitor_avrcp_metadata(
                         info!("Received AVRCP metadata update (iface={})", iface_name);
                         if let Ok(mut meta) = metadata.lock() {
                             meta.update_from_dbus(&changed_props);
+                        }
+                    }
+
+                    if let Some(old) = old_meta {
+                        if let Ok(meta) = metadata.lock() {
+                            let new = meta.clone();
+                            drop(meta);
+                            maybe_split(&recorder, old, new);
                         }
                     }
                 }
@@ -626,7 +692,8 @@ fn parse_track_variant(
 async fn poll_avrcp_metadata(
     metadata: &Arc<Mutex<avrcp::TrackMetadata>>,
     conn: &Arc<SyncConnection>,
-) -> Result<()> {
+) -> Result<Option<(avrcp::TrackMetadata, avrcp::TrackMetadata)>> {
+    let old = metadata.lock().ok().map(|m| m.clone());
     // BlueZ exposes all objects via ObjectManager, but distros differ on which
     // path exports the interface. Most commonly it's on '/'.
     async fn get_managed_objects(
@@ -684,7 +751,24 @@ async fn poll_avrcp_metadata(
         }
     }
 
-    Ok(())
+    let (Some(old), Ok(meta)) = (old, metadata.lock()) else {
+        return Ok(None);
+    };
+    let new = meta.clone();
+    drop(meta);
+
+    // Only report a change when we'd actually split.
+    let changed = {
+        if let (Some(old_title), Some(new_title)) = (&old.title, &new.title) {
+            old_title != new_title
+        } else if old.title.is_none() && new.title.is_none() {
+            matches!((old.track_number, new.track_number), (Some(o), Some(n)) if o != n)
+        } else {
+            false
+        }
+    };
+
+    Ok(if changed { Some((old, new)) } else { None })
 }
 
 /// Configure the Bluetooth adapter to be discoverable and pairable with the specified name

@@ -20,7 +20,8 @@ pub struct AudioRecorder {
 struct Recording {
     wav_writer: WavWriter<std::io::BufWriter<File>>,
     temp_path: PathBuf,
-    final_path: PathBuf,
+    counter: u32,
+    timestamp: u64,
     sample_count: usize,
 }
 
@@ -59,11 +60,15 @@ impl AudioRecorder {
         self.sample_bits
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.current_recording.is_some()
+    }
+
     /// Start a new recording
     pub fn start_recording(&mut self, filename: Option<String>) -> Result<()> {
         // Stop any existing recording
         if self.current_recording.is_some() {
-            self.stop_recording()?;
+            self.stop_recording(None)?;
         }
 
         // Create filename with timestamp if not unique
@@ -75,15 +80,14 @@ impl AudioRecorder {
         // Increment recording counter
         self.recording_counter += 1;
 
-        let base_name = filename.unwrap_or_else(|| format!("recording_{}", timestamp));
-        let numbered_name = format!("{:03}_{}", self.recording_counter, base_name);
-        let temp_filename = format!("{}.temp.wav", numbered_name);
+        let _base_name = filename.unwrap_or_else(|| format!("recording_{}", timestamp));
+
+        // The final filename will be chosen at stop time (so metadata is current).
+        // Use a stable temp filename while recording.
+        let temp_filename = format!("{:03}_{}.temp.wav", self.recording_counter, timestamp);
         let temp_path = self.output_dir.join(&temp_filename);
 
-        let final_filename = format!("{}.wav", numbered_name);
-        let final_path = self.output_dir.join(&final_filename);
-
-        info!("Starting recording: {}", final_path.display());
+        info!("Starting recording: {} (temp)", temp_path.display());
 
         // Create WAV writer
         let spec = WavSpec {
@@ -99,7 +103,8 @@ impl AudioRecorder {
         self.current_recording = Some(Recording {
             wav_writer,
             temp_path,
-            final_path,
+            counter: self.recording_counter,
+            timestamp,
             sample_count: 0,
         });
 
@@ -163,7 +168,7 @@ impl AudioRecorder {
     }
 
     /// Stop the current recording and finalize the file
-    pub fn stop_recording(&mut self) -> Result<()> {
+    pub fn stop_recording(&mut self, filename: Option<String>) -> Result<()> {
         if let Some(recording) = self.current_recording.take() {
             info!(
                 "Stopping recording: {} samples recorded",
@@ -176,11 +181,15 @@ impl AudioRecorder {
                 .finalize()
                 .context("Failed to finalize WAV file")?;
 
+            let base_name = filename.unwrap_or_else(|| format!("recording_{}", recording.timestamp));
+            let final_filename = format!("{:03}_{}.wav", recording.counter, base_name);
+            let final_path = self.output_dir.join(&final_filename);
+
             // Rename temp file to final location
-            std::fs::rename(&recording.temp_path, &recording.final_path)
+            std::fs::rename(&recording.temp_path, &final_path)
                 .context("Failed to rename recording file")?;
 
-            info!("Recording saved: {}", recording.final_path.display());
+            info!("Recording saved: {}", final_path.display());
         }
 
         Ok(())
@@ -203,6 +212,6 @@ impl AudioRecorder {
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
         // Ensure recording is stopped when recorder is dropped
-        let _ = self.stop_recording();
+        let _ = self.stop_recording(None);
     }
 }
