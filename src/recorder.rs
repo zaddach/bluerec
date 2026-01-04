@@ -13,6 +13,7 @@ pub struct AudioRecorder {
     current_recording: Option<Recording>,
     sample_rate: u32,
     channels: u16,
+    sample_bits: u16,
     recording_counter: u32,
 }
 
@@ -30,6 +31,7 @@ impl AudioRecorder {
             current_recording: None,
             sample_rate: 44100,
             channels: 2,
+            sample_bits: 16,
             recording_counter: 0,
         }
     }
@@ -43,8 +45,18 @@ impl AudioRecorder {
         self.channels = channels;
     }
 
+    pub fn set_sample_bits(&mut self, sample_bits: u16) {
+        let sample_bits = if sample_bits == 32 { 32 } else { 16 };
+        info!("Audio sample format: {}-bit PCM", sample_bits);
+        self.sample_bits = sample_bits;
+    }
+
     pub fn audio_config(&self) -> (u32, u16) {
         (self.sample_rate, self.channels)
+    }
+
+    pub fn audio_format(&self) -> u16 {
+        self.sample_bits
     }
 
     /// Start a new recording
@@ -77,7 +89,7 @@ impl AudioRecorder {
         let spec = WavSpec {
             channels: self.channels,
             sample_rate: self.sample_rate,
-            bits_per_sample: 16,
+            bits_per_sample: self.sample_bits,
             sample_format: hound::SampleFormat::Int,
         };
 
@@ -94,9 +106,12 @@ impl AudioRecorder {
         Ok(())
     }
 
-    /// Write audio samples to the current recording
-    pub fn write_samples(&mut self, samples: &[i16]) -> Result<()> {
+    /// Write 16-bit PCM samples to the current recording
+    pub fn write_samples_i16(&mut self, samples: &[i16]) -> Result<()> {
         if let Some(ref mut recording) = self.current_recording {
+            if self.sample_bits != 16 {
+                anyhow::bail!("Attempted to write i16 samples to {}-bit WAV", self.sample_bits);
+            }
             for &sample in samples {
                 recording
                     .wav_writer
@@ -105,6 +120,34 @@ impl AudioRecorder {
             }
             recording.sample_count += samples.len();
             
+            if recording.sample_count % (self.sample_rate as usize * 10) == 0 {
+                debug!(
+                    "Recorded {} samples (~{} seconds)",
+                    recording.sample_count,
+                    recording.sample_count / self.sample_rate as usize
+                );
+            }
+        } else {
+            warn!("Attempted to write samples without active recording");
+        }
+
+        Ok(())
+    }
+
+    /// Write 32-bit PCM samples to the current recording
+    pub fn write_samples_i32(&mut self, samples: &[i32]) -> Result<()> {
+        if let Some(ref mut recording) = self.current_recording {
+            if self.sample_bits != 32 {
+                anyhow::bail!("Attempted to write i32 samples to {}-bit WAV", self.sample_bits);
+            }
+            for &sample in samples {
+                recording
+                    .wav_writer
+                    .write_sample(sample)
+                    .context("Failed to write WAV sample")?;
+            }
+            recording.sample_count += samples.len();
+
             if recording.sample_count % (self.sample_rate as usize * 10) == 0 {
                 debug!(
                     "Recorded {} samples (~{} seconds)",
@@ -150,7 +193,7 @@ impl AudioRecorder {
 
         // Write to current recording
         if !pcm_samples.is_empty() {
-            self.write_samples(&pcm_samples)?;
+            self.write_samples_i16(&pcm_samples)?;
         }
 
         Ok(())

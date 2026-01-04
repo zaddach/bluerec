@@ -7,6 +7,21 @@ use log::{debug, info, warn};
 
 use crate::a2dp::A2dpCodecKind;
 
+#[derive(Debug, Clone)]
+pub enum PcmSamples {
+    I16(Vec<i16>),
+    I32(Vec<i32>),
+}
+
+impl PcmSamples {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            PcmSamples::I16(v) => v.is_empty(),
+            PcmSamples::I32(v) => v.is_empty(),
+        }
+    }
+}
+
 pub enum AudioDecoder {
     Sbc(SbcDecoder),
     AptxHd(FfmpegPacketDecoder),
@@ -26,17 +41,17 @@ impl AudioDecoder {
         }
     }
 
-    pub fn decode(&mut self, data: &[u8]) -> Result<Vec<i16>> {
+    pub fn decode(&mut self, data: &[u8]) -> Result<PcmSamples> {
         match self {
-            AudioDecoder::Sbc(d) => d.decode(data),
-            AudioDecoder::AptxHd(d) => d.decode(data),
+            AudioDecoder::Sbc(d) => Ok(PcmSamples::I16(d.decode(data)?)),
+            AudioDecoder::AptxHd(d) => Ok(PcmSamples::I32(d.decode_i32(data)?)),
         }
     }
 
-    pub fn flush(&mut self) -> Result<Vec<i16>> {
+    pub fn flush(&mut self) -> Result<PcmSamples> {
         match self {
-            AudioDecoder::Sbc(d) => d.flush(),
-            AudioDecoder::AptxHd(d) => d.flush(),
+            AudioDecoder::Sbc(d) => Ok(PcmSamples::I16(d.flush()?)),
+            AudioDecoder::AptxHd(d) => Ok(PcmSamples::I32(d.flush_i32()?)),
         }
     }
 }
@@ -50,7 +65,6 @@ pub struct SbcDecoder {
 fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
     let mut samples = Vec::new();
 
-    // Get frame parameters
     let channels = frame.channels() as usize;
     let num_samples = frame.samples();
     let format = frame.format();
@@ -99,7 +113,6 @@ fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
             }
         }
         ffmpeg::format::Sample::I32(sample_type) => {
-            // Some decoders (aptx/aptx_hd) commonly output 32-bit PCM.
             // Down-convert to i16 by taking the high 16 bits.
             if sample_type == ffmpeg::format::sample::Type::Planar {
                 for sample_idx in 0..num_samples {
@@ -136,7 +149,12 @@ fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
                     let mut offset = 0;
                     let mut sample_index = 0usize;
                     while offset + 3 < data.len() && sample_index < (num_samples * channels) {
-                        let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                        let bytes = [
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ];
                         let v = i32::from_ne_bytes(bytes);
                         let s = (v >> 16).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                         samples.push(s);
@@ -173,7 +191,8 @@ fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
                             let plane = frame.plane::<f32>(ch);
                             if sample_idx < plane.len() {
                                 let float_sample = plane[sample_idx];
-                                let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                let sample =
+                                    (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                                 samples.push(sample);
                             }
                         }
@@ -182,7 +201,12 @@ fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
                     let mut offset = 0;
                     let mut sample_index = 0usize;
                     while offset + 3 < data.len() && sample_index < (num_samples * channels) {
-                        let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                        let bytes = [
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ];
                         let float_sample = f32::from_ne_bytes(bytes);
                         let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                         samples.push(sample);
@@ -198,6 +222,157 @@ fn extract_pcm_samples(frame: &Audio) -> Result<Vec<i16>> {
     Ok(samples)
 }
 
+fn extract_pcm_samples_i32(frame: &Audio) -> Result<Vec<i32>> {
+    let mut samples = Vec::new();
+
+    let channels = frame.channels() as usize;
+    let num_samples = frame.samples();
+    let format = frame.format();
+
+    match format {
+        ffmpeg::format::Sample::I32(sample_type) => {
+            if sample_type == ffmpeg::format::sample::Type::Planar {
+                for sample_idx in 0..num_samples {
+                    for ch in 0..channels {
+                        let plane = frame.plane::<i32>(ch);
+                        if sample_idx < plane.len() {
+                            samples.push(plane[sample_idx]);
+                        }
+                    }
+                }
+            } else {
+                let data = frame.data(0);
+                let expected_bytes = num_samples * channels * 4;
+
+                if channels > 1 && data.len() < expected_bytes {
+                    debug!(
+                        "Packed i32 data len {} < expected {}; falling back to planar interleave",
+                        data.len(),
+                        expected_bytes
+                    );
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let plane = frame.plane::<i32>(ch);
+                            if sample_idx < plane.len() {
+                                samples.push(plane[sample_idx]);
+                            }
+                        }
+                    }
+                } else {
+                    let mut offset = 0;
+                    let mut sample_index = 0usize;
+                    while offset + 3 < data.len() && sample_index < (num_samples * channels) {
+                        let bytes = [
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ];
+                        samples.push(i32::from_ne_bytes(bytes));
+                        offset += 4;
+                        sample_index += 1;
+                    }
+                }
+            }
+        }
+        ffmpeg::format::Sample::I16(sample_type) => {
+            // Up-convert i16 into i32 container.
+            if sample_type == ffmpeg::format::sample::Type::Planar {
+                for sample_idx in 0..num_samples {
+                    for ch in 0..channels {
+                        let plane = frame.plane::<i16>(ch);
+                        if sample_idx < plane.len() {
+                            samples.push((plane[sample_idx] as i32) << 16);
+                        }
+                    }
+                }
+            } else {
+                let data = frame.data(0);
+                let expected_bytes = num_samples * channels * 2;
+
+                if channels > 1 && data.len() < expected_bytes {
+                    debug!(
+                        "Packed i16 data len {} < expected {}; falling back to planar interleave",
+                        data.len(),
+                        expected_bytes
+                    );
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let plane = frame.plane::<i16>(ch);
+                            if sample_idx < plane.len() {
+                                samples.push((plane[sample_idx] as i32) << 16);
+                            }
+                        }
+                    }
+                } else {
+                    let mut i = 0;
+                    while (i + 1) < data.len() && (i / 2) < (num_samples * channels) {
+                        let s = i16::from_ne_bytes([data[i], data[i + 1]]);
+                        samples.push((s as i32) << 16);
+                        i += 2;
+                    }
+                }
+            }
+        }
+        ffmpeg::format::Sample::F32(sample_type) => {
+            // Map [-1,1] float into full i32 range.
+            let to_i32 = |f: f32| -> i32 {
+                let v = (f.clamp(-1.0, 1.0) * (i32::MAX as f32)).round() as i64;
+                v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            };
+            if sample_type == ffmpeg::format::sample::Type::Planar {
+                for sample_idx in 0..num_samples {
+                    for ch in 0..channels {
+                        let plane = frame.plane::<f32>(ch);
+                        if sample_idx < plane.len() {
+                            samples.push(to_i32(plane[sample_idx]));
+                        }
+                    }
+                }
+            } else {
+                let data = frame.data(0);
+                let expected_bytes = num_samples * channels * 4;
+
+                if channels > 1 && data.len() < expected_bytes {
+                    debug!(
+                        "Packed f32 data len {} < expected {}; falling back to planar interleave",
+                        data.len(),
+                        expected_bytes
+                    );
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let plane = frame.plane::<f32>(ch);
+                            if sample_idx < plane.len() {
+                                samples.push(to_i32(plane[sample_idx]));
+                            }
+                        }
+                    }
+                } else {
+                    let mut offset = 0;
+                    let mut sample_index = 0usize;
+                    while offset + 3 < data.len() && sample_index < (num_samples * channels) {
+                        let bytes = [
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ];
+                        samples.push(to_i32(f32::from_ne_bytes(bytes)));
+                        offset += 4;
+                        sample_index += 1;
+                    }
+                }
+            }
+        }
+        _ => warn!(
+            "Unsupported audio format: {:?}, cannot extract i32 samples",
+            format
+        ),
+    }
+
+    Ok(samples)
+}
+
 impl SbcDecoder {
     /// Create a new SBC decoder
     pub fn new() -> Result<Self> {
@@ -205,15 +380,12 @@ impl SbcDecoder {
     }
 
     pub fn new_with_config(sample_rate: u32, channels: u16) -> Result<Self> {
-        // Initialize FFmpeg
         ffmpeg::init().context("Failed to initialize FFmpeg")?;
 
-        // Find SBC codec
         let sbc_codec = ffmpeg::codec::decoder::find_by_name("sbc")
             .or_else(|| ffmpeg::codec::decoder::find(codec::Id::SBC))
             .context("SBC codec not found in FFmpeg - ensure FFmpeg was compiled with SBC support")?;
 
-        // Create decoder context and open it as SBC.
         let context = codec::context::Context::new();
         let mut decoder = context
             .decoder()
@@ -397,6 +569,25 @@ impl FfmpegPacketDecoder {
         Ok(samples)
     }
 
+    pub fn decode_i32(&mut self, data: &[u8]) -> Result<Vec<i32>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let packet = ffmpeg::codec::packet::Packet::copy(data);
+        self.decoder
+            .send_packet(&packet)
+            .context("Failed to send packet to decoder")?;
+
+        let mut samples = Vec::new();
+        let mut decoded_frame = Audio::empty();
+        while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
+            samples.extend(extract_pcm_samples_i32(&decoded_frame)?);
+        }
+
+        Ok(samples)
+    }
+
     pub fn flush(&mut self) -> Result<Vec<i16>> {
         self.decoder.send_eof().context("Failed to send EOF")?;
 
@@ -404,6 +595,18 @@ impl FfmpegPacketDecoder {
         let mut decoded_frame = Audio::empty();
         while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
             samples.extend(extract_pcm_samples(&decoded_frame)?);
+        }
+
+        Ok(samples)
+    }
+
+    pub fn flush_i32(&mut self) -> Result<Vec<i32>> {
+        self.decoder.send_eof().context("Failed to send EOF")?;
+
+        let mut samples = Vec::new();
+        let mut decoded_frame = Audio::empty();
+        while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
+            samples.extend(extract_pcm_samples_i32(&decoded_frame)?);
         }
 
         Ok(samples)

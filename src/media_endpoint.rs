@@ -118,6 +118,7 @@ impl MediaEndpointHandler {
 
                                         if let Ok(mut recorder) = data.recorder.lock() {
                                             recorder.set_audio_config(config.sampling_frequency, config.channels());
+                                            recorder.set_sample_bits(16);
                                         }
                                     }
                                     Err(e) => warn!("Failed to parse SBC configuration: {}", e),
@@ -163,6 +164,7 @@ impl MediaEndpointHandler {
 
                                     if let Ok(mut recorder) = data.recorder.lock() {
                                         recorder.set_audio_config(sample_rate, channels);
+                                        recorder.set_sample_bits(32);
                                     }
                                 }
                             }

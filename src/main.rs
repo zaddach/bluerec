@@ -429,19 +429,30 @@ async fn stream_audio(
                 let payload = maybe_extract_a2dp_payload(packet, codec_kind);
 
                 match decoder.decode(payload) {
-                    Ok(samples) => {
-                        debug!("Decoded {} samples", samples.len());
-                        
-                        // Write to recorder
+                    Ok(pcm) => {
+                        let sample_count = match &pcm {
+                            crate::codec::PcmSamples::I16(v) => v.len(),
+                            crate::codec::PcmSamples::I32(v) => v.len(),
+                        };
+                        debug!("Decoded {} samples", sample_count);
+
                         if let Ok(mut rec) = recorder.lock() {
-                            if let Err(e) = rec.write_samples(&samples) {
+                            let write_result = match pcm {
+                                crate::codec::PcmSamples::I16(samples) => {
+                                    rec.write_samples_i16(&samples)
+                                }
+                                crate::codec::PcmSamples::I32(samples) => {
+                                    rec.write_samples_i32(&samples)
+                                }
+                            };
+                            if let Err(e) = write_result {
                                 error!("Failed to write samples: {}", e);
                                 break;
                             }
                         }
                     }
                     Err(e) => {
-                        warn!("SBC decode error: {}", e);
+                        warn!("Decode error: {}", e);
                         // Continue on decode errors - might be partial frames
                     }
                 }
@@ -460,10 +471,17 @@ async fn stream_audio(
 
     // Flush any remaining samples
     match decoder.flush() {
-        Ok(samples) if !samples.is_empty() => {
-            info!("Flushed {} remaining samples", samples.len());
+        Ok(pcm) if !pcm.is_empty() => {
+            let sample_count = match &pcm {
+                crate::codec::PcmSamples::I16(v) => v.len(),
+                crate::codec::PcmSamples::I32(v) => v.len(),
+            };
+            info!("Flushed {} remaining samples", sample_count);
             if let Ok(mut rec) = recorder.lock() {
-                let _ = rec.write_samples(&samples);
+                let _ = match pcm {
+                    crate::codec::PcmSamples::I16(samples) => rec.write_samples_i16(&samples),
+                    crate::codec::PcmSamples::I32(samples) => rec.write_samples_i32(&samples),
+                };
             }
         }
         _ => {}
