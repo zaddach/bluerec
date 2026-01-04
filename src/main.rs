@@ -13,7 +13,7 @@ use std::fs;
 use std::os::unix::io::FromRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::time;
 
@@ -105,23 +105,32 @@ async fn main() -> Result<()> {
         Box::new(move |msg, conn| {
             // Route message based on path
             let path = msg.path().map(|p| p.to_string());
+            let interface = msg.interface().map(|i| i.to_string());
+            let member = msg.member().map(|m| m.to_string());
             
-            debug!("Received D-Bus message for path: {:?}", path);
+            debug!("Received D-Bus message: path={:?}, interface={:?}, member={:?}", 
+                   path, interface, member);
             
-            if let Some(p) = path {
+            if let Some(ref p) = path {
                 if p.starts_with("/org/bluez/bluerec/agent") {
                     // Agent message
                     debug!("Routing to agent handler");
                     if let Ok(mut agent_guard) = agent_cr.lock() {
-                        agent_guard.handle_message(msg, conn).ok();
+                        let _ = agent_guard.handle_message(msg, conn);
+                    } else {
+                        error!("Failed to lock agent crossroads");
                     }
                 } else {
                     // MediaEndpoint message
                     debug!("Routing to media endpoint handler");
                     if let Ok(mut cr_guard) = cr.lock() {
-                        cr_guard.handle_message(msg, conn).ok();
+                        let _ = cr_guard.handle_message(msg, conn);
+                    } else {
+                        error!("Failed to lock MediaEndpoint crossroads");
                     }
                 }
+            } else {
+                warn!("Received message with no path");
             }
             true
         }),
@@ -189,6 +198,7 @@ async fn monitor_transport_state(
         .context("Failed to add D-Bus match rule")?;
 
     let mut streaming = false;
+    let mut last_acquire_attempt: Option<Instant> = None;
 
     loop {
         time::sleep(Duration::from_millis(500)).await;
@@ -225,14 +235,27 @@ async fn monitor_transport_state(
             Ok(state) => {
                 debug!("Transport state: {}", state);
 
-                if state == "active" && !streaming {
-                    info!("Transport became active - starting audio stream");
-                    
-                    // Acquire transport
+                // BlueZ transitions: idle -> pending -> active.
+                // In practice, BlueZ expects the client to call Acquire() while in "pending",
+                // and the transport becomes "active" once acquired.
+                let should_stream = state == "pending" || state == "active";
+
+                if should_stream && !streaming {
+                    // Prevent tight-looping if Acquire fails.
+                    if last_acquire_attempt
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                    {
+                        continue;
+                    }
+                    last_acquire_attempt = Some(Instant::now());
+
+                    info!("Transport state is '{}' - acquiring and starting audio stream", state);
+
                     match handler.acquire_transport().await {
                         Ok((fd, mtu)) => {
                             info!("Acquired transport: fd={}, mtu={}", fd, mtu);
                             streaming = true;
+                            last_acquire_attempt = None;
 
                             // Start recording with metadata filename
                             let filename = if let Ok(meta) = metadata.lock() {
@@ -254,7 +277,7 @@ async fn monitor_transport_state(
                             let recorder_clone = recorder.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = stream_audio(fd_copy, recorder_clone).await {
-                                    error!("Audio streaming error: {}", e);
+                                    error!("Audio streaming error: {:#}", e);
                                 }
                             });
                         }
@@ -262,7 +285,10 @@ async fn monitor_transport_state(
                             error!("Failed to acquire transport: {}", e);
                         }
                     }
-                } else if state != "active" && streaming {
+                } else if !should_stream {
+                    last_acquire_attempt = None;
+
+                    if streaming {
                     info!("Transport no longer active - stopping stream");
                     streaming = false;
 
@@ -273,6 +299,7 @@ async fn monitor_transport_state(
                     }
 
                     let _ = handler.release_transport().await;
+                    }
                 }
             }
             Err(e) => {
@@ -289,8 +316,12 @@ async fn stream_audio(
 ) -> Result<()> {
     info!("Starting audio streaming from fd {}", fd);
 
-    // Create decoder
-    let mut decoder = SbcDecoder::new()
+    let (sample_rate, channels) = recorder
+        .lock()
+        .map(|r| r.audio_config())
+        .unwrap_or((44100, 2));
+
+    let mut decoder = SbcDecoder::new_with_config(sample_rate, channels)
         .context("Failed to create SBC decoder")?;
 
     // Convert raw fd to tokio async file
@@ -300,6 +331,69 @@ async fn stream_audio(
 
     let mut buffer = vec![0u8; 4096];
     let mut total_bytes = 0;
+
+    fn maybe_extract_a2dp_sbc_payload(packet: &[u8]) -> &[u8] {
+        // BlueZ transports may deliver either:
+        // - RTP packets, with payload = 1 byte SBC payload header + SBC frames, OR
+        // - raw SBC frames directly.
+        //
+        // IMPORTANT: the SBC syncword is 0x9C, whose top bits are "10" (same as RTP v2),
+        // so we must not treat "version==2" as sufficient evidence of RTP.
+        if packet.len() < 2 {
+            return packet;
+        }
+        if packet[0] == 0x9C {
+            // Definitely raw SBC.
+            return packet;
+        }
+
+        // Quick RTP plausibility check.
+        if packet.len() < 14 {
+            return packet;
+        }
+        let v = packet[0] >> 6;
+        if v != 2 {
+            return packet;
+        }
+
+        let has_padding = (packet[0] & 0x20) != 0;
+        let has_extension = (packet[0] & 0x10) != 0;
+        let csrc_count = (packet[0] & 0x0f) as usize;
+
+        let mut header_len = 12 + (csrc_count * 4);
+        if packet.len() <= header_len {
+            return packet;
+        }
+
+        if has_extension {
+            if packet.len() < header_len + 4 {
+                return packet;
+            }
+            let ext_len_words = u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]) as usize;
+            header_len += 4 + (ext_len_words * 4);
+            if packet.len() <= header_len {
+                return packet;
+            }
+        }
+
+        let mut end = packet.len();
+        if has_padding {
+            let pad_len = *packet.last().unwrap() as usize;
+            if pad_len == 0 || pad_len >= end {
+                return packet;
+            }
+            end -= pad_len;
+        }
+
+        let payload = &packet[header_len..end];
+        // For SBC-over-RTP, payload[0] is SBC payload header, and payload[1] should be SBC syncword 0x9C.
+        if payload.len() < 2 || payload[1] != 0x9C {
+            return packet;
+        }
+
+        // Skip the SBC payload header byte.
+        &payload[1..]
+    }
 
     loop {
         match file.read(&mut buffer).await {
@@ -312,7 +406,10 @@ async fn stream_audio(
                 debug!("Read {} bytes from transport", n);
 
                 // Decode SBC data
-                match decoder.decode(&buffer[..n]) {
+                let packet = &buffer[..n];
+                let sbc_payload = maybe_extract_a2dp_sbc_payload(packet);
+
+                match decoder.decode(sbc_payload) {
                     Ok(samples) => {
                         debug!("Decoded {} samples", samples.len());
                         
@@ -329,6 +426,11 @@ async fn stream_audio(
                         // Continue on decode errors - might be partial frames
                     }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // The transport fd is often non-blocking; wait a moment and retry.
+                time::sleep(Duration::from_millis(10)).await;
+                continue;
             }
             Err(e) => {
                 error!("Read error from transport: {}", e);

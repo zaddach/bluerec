@@ -65,28 +65,24 @@ impl MediaEndpointHandler {
                     // Store transport path
                     *data.transport_path.lock().unwrap() = Some(transport.into_static());
                     
-                    // Extract and parse SBC configuration
-                    if let Some(caps_variant) = properties.get("Capabilities") {
-                        if let Some(caps_iter) = caps_variant.0.as_iter() {
-                            let caps_vec: Vec<u8> = caps_iter
+                    // Extract and parse SBC configuration.
+                    // BlueZ sends the selected codec configuration under the "Configuration" key.
+                    if let Some(config_variant) = properties.get("Configuration") {
+                        if let Some(cfg_iter) = config_variant.0.as_iter() {
+                            let cfg_vec: Vec<u8> = cfg_iter
                                 .filter_map(|v| v.as_u64().map(|u| u as u8))
                                 .collect();
-                            
-                            debug!("Received capabilities: {:?}", caps_vec);
-                            
-                            match SbcConfiguration::from_capabilities(&caps_vec) {
+
+                            debug!("Received configuration: {:?}", cfg_vec);
+
+                            match SbcConfiguration::from_capabilities(&cfg_vec) {
                                 Ok(config) => {
                                     info!("Configured SBC: {:?}", config);
-                                    
-                                    // Store configuration
+
                                     *data.sbc_config.lock().unwrap() = Some(config.clone());
-                                    
-                                    // Update recorder with configuration
+
                                     if let Ok(mut recorder) = data.recorder.lock() {
-                                        recorder.set_audio_config(
-                                            config.sampling_frequency,
-                                            config.channels(),
-                                        );
+                                        recorder.set_audio_config(config.sampling_frequency, config.channels());
                                     }
                                 }
                                 Err(e) => {
@@ -94,6 +90,8 @@ impl MediaEndpointHandler {
                                 }
                             }
                         }
+                    } else {
+                        debug!("SetConfiguration properties missing 'Configuration' key (keys: {:?})", properties.keys());
                     }
                     
                     Ok(())
@@ -108,6 +106,16 @@ impl MediaEndpointHandler {
                 |_ctx, _data, (capabilities,): (Vec<u8>,)| {
                     info!("SelectConfiguration called");
                     debug!("Remote capabilities: {:?}", capabilities);
+
+                    // For now we only support SBC. BlueZ will only call this endpoint
+                    // for the codec we registered (SBC), but keeping this defensive
+                    // makes debugging easier.
+                    if capabilities.len() < 4 {
+                        return Err(dbus::MethodErr::failed(&format!(
+                            "Invalid SBC capabilities length: {}",
+                            capabilities.len()
+                        )));
+                    }
                     
                     // Parse remote capabilities and select best configuration
                     let config = SbcConfiguration::from_capabilities(&capabilities)

@@ -7,32 +7,41 @@ pub const A2DP_CODEC_MPEG12: u8 = 0x01;
 pub const A2DP_CODEC_MPEG24: u8 = 0x02;
 pub const A2DP_CODEC_ATRAC: u8 = 0x03;
 
-// SBC Capabilities
+// SBC capabilities bit layout (A2DP spec / BlueZ):
+//
+// Byte 0:
+//   bits 7-4 sampling frequency (0x80/0x40/0x20/0x10)
+//   bits 3-0 channel mode       (0x08/0x04/0x02/0x01)
+// Byte 1:
+//   bits 7-4 block length       (0x80/0x40/0x20/0x10)
+//   bits 3-2 subbands           (0x08/0x04)
+//   bits 1-0 allocation method  (0x02/0x01)
+
 // Sampling Frequency
-pub const SBC_SAMPLING_FREQ_16000: u8 = 1 << 3;
-pub const SBC_SAMPLING_FREQ_32000: u8 = 1 << 2;
-pub const SBC_SAMPLING_FREQ_44100: u8 = 1 << 1;
-pub const SBC_SAMPLING_FREQ_48000: u8 = 1 << 0;
+pub const SBC_SAMPLING_FREQ_16000: u8 = 0x80;
+pub const SBC_SAMPLING_FREQ_32000: u8 = 0x40;
+pub const SBC_SAMPLING_FREQ_44100: u8 = 0x20;
+pub const SBC_SAMPLING_FREQ_48000: u8 = 0x10;
 
 // Channel Mode
-pub const SBC_CHANNEL_MODE_MONO: u8 = 1 << 3;
-pub const SBC_CHANNEL_MODE_DUAL_CHANNEL: u8 = 1 << 2;
-pub const SBC_CHANNEL_MODE_STEREO: u8 = 1 << 1;
-pub const SBC_CHANNEL_MODE_JOINT_STEREO: u8 = 1 << 0;
+pub const SBC_CHANNEL_MODE_MONO: u8 = 0x08;
+pub const SBC_CHANNEL_MODE_DUAL_CHANNEL: u8 = 0x04;
+pub const SBC_CHANNEL_MODE_STEREO: u8 = 0x02;
+pub const SBC_CHANNEL_MODE_JOINT_STEREO: u8 = 0x01;
 
 // Block Length
-pub const SBC_BLOCK_LENGTH_4: u8 = 1 << 3;
-pub const SBC_BLOCK_LENGTH_8: u8 = 1 << 2;
-pub const SBC_BLOCK_LENGTH_12: u8 = 1 << 1;
-pub const SBC_BLOCK_LENGTH_16: u8 = 1 << 0;
+pub const SBC_BLOCK_LENGTH_4: u8 = 0x80;
+pub const SBC_BLOCK_LENGTH_8: u8 = 0x40;
+pub const SBC_BLOCK_LENGTH_12: u8 = 0x20;
+pub const SBC_BLOCK_LENGTH_16: u8 = 0x10;
 
 // Subbands
-pub const SBC_SUBBANDS_4: u8 = 1 << 1;
-pub const SBC_SUBBANDS_8: u8 = 1 << 0;
+pub const SBC_SUBBANDS_4: u8 = 0x08;
+pub const SBC_SUBBANDS_8: u8 = 0x04;
 
 // Allocation Method
-pub const SBC_ALLOCATION_SNR: u8 = 1 << 1;
-pub const SBC_ALLOCATION_LOUDNESS: u8 = 1 << 0;
+pub const SBC_ALLOCATION_SNR: u8 = 0x02;
+pub const SBC_ALLOCATION_LOUDNESS: u8 = 0x01;
 
 #[derive(Debug, Clone)]
 pub struct SbcConfiguration {
@@ -208,7 +217,7 @@ impl SbcConfiguration {
                 | SBC_ALLOCATION_SNR
                 | SBC_ALLOCATION_LOUDNESS,
             2,   // Min bitpool
-            250, // Max bitpool
+            53,  // Max bitpool (standard SBC maximum)
         ]
     }
 

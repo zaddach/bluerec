@@ -43,6 +43,10 @@ impl AudioRecorder {
         self.channels = channels;
     }
 
+    pub fn audio_config(&self) -> (u32, u16) {
+        (self.sample_rate, self.channels)
+    }
+
     /// Start a new recording
     pub fn start_recording(&mut self, filename: Option<String>) -> Result<()> {
         // Stop any existing recording

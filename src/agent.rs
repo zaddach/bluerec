@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const AGENT_PATH: &str = "/org/bluez/bluerec/agent";
-const AGENT_CAPABILITY: &str = "NoInputNoOutput";
+const AGENT_CAPABILITY: &str = "DisplayOnly";
 
 /// Bluetooth Agent for handling pairing requests
 pub struct BluetoothAgent {

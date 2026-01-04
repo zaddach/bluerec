@@ -162,9 +162,16 @@ sudo tee /etc/dbus-1/system.d/bluerec.conf << 'EOF'
 <busconfig>
   <policy user="YOUR_USERNAME">
     <allow send_destination="org.bluez"/>
+    <!-- Replies to BlueZ calls go to BlueZ's unique name (":1.xxx") -->
+    <allow send_type="method_return"/>
+    <allow send_type="error"/>
     <allow send_interface="org.bluez.Media1"/>
     <allow send_interface="org.bluez.MediaEndpoint1"/>
     <allow send_interface="org.bluez.MediaTransport1"/>
+
+    <!-- Allow BlueZ to call into our MediaEndpoint/Agent objects -->
+    <allow receive_interface="org.bluez.MediaEndpoint1"/>
+    <allow receive_interface="org.bluez.Agent1"/>
   </policy>
 </busconfig>
 EOF

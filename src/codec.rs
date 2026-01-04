@@ -8,30 +8,53 @@ use log::{debug, info, warn};
 /// SBC decoder using FFmpeg's libavcodec
 pub struct SbcDecoder {
     decoder: ffmpeg::decoder::Audio,
-    frame_buffer: Vec<i16>,
+    pending: Vec<u8>,
 }
 
 impl SbcDecoder {
     /// Create a new SBC decoder
     pub fn new() -> Result<Self> {
+        Self::new_with_config(44100, 2)
+    }
+
+    pub fn new_with_config(sample_rate: u32, channels: u16) -> Result<Self> {
         // Initialize FFmpeg
         ffmpeg::init().context("Failed to initialize FFmpeg")?;
-        
+
         // Find SBC codec
-        let _codec = ffmpeg::codec::decoder::find_by_name("sbc")
+        let sbc_codec = ffmpeg::codec::decoder::find_by_name("sbc")
             .or_else(|| ffmpeg::codec::decoder::find(codec::Id::SBC))
             .context("SBC codec not found in FFmpeg - ensure FFmpeg was compiled with SBC support")?;
-        
-        // Create decoder context
+
+        // Create decoder context and open it as SBC.
         let context = codec::context::Context::new();
-        let decoder = context.decoder().audio()
-            .context("Failed to create audio decoder context")?;
-        
-        info!("SBC decoder initialized using FFmpeg libavcodec");
-        
+        let mut decoder = context
+            .decoder()
+            .open_as(sbc_codec)
+            .context("Failed to open SBC decoder")?
+            .audio()
+            .context("Failed to create SBC audio decoder")?;
+
+        // Hint negotiated output format to FFmpeg. Some SBC decoder builds are fragile
+        // when these are unset/default.
+        let layout = if channels == 1 {
+            ffmpeg::channel_layout::ChannelLayout::MONO
+        } else {
+            ffmpeg::channel_layout::ChannelLayout::STEREO
+        };
+        decoder.set_channel_layout(layout);
+        unsafe {
+            (*decoder.as_mut_ptr()).sample_rate = sample_rate as i32;
+        }
+
+        info!(
+            "SBC decoder initialized using FFmpeg libavcodec ({} Hz, {} ch)",
+            sample_rate, channels
+        );
+
         Ok(SbcDecoder {
             decoder,
-            frame_buffer: Vec::new(),
+            pending: Vec::new(),
         })
     }
 
@@ -42,26 +65,64 @@ impl SbcDecoder {
             return Ok(Vec::new());
         }
 
-        debug!("Decoding {} bytes of SBC data", sbc_data.len());
+        // A2DP commonly delivers multiple SBC frames per packet and may fragment frames.
+        // Buffer bytes and decode frame-by-frame based on SBC syncword + header.
+        self.pending.extend_from_slice(sbc_data);
+        debug!("Decoding {} bytes of SBC data (pending={})", sbc_data.len(), self.pending.len());
 
-        // Create a packet from the input data
-        let packet = ffmpeg::codec::packet::Packet::copy(sbc_data);
-        
         let mut samples = Vec::new();
 
-        // Send packet to decoder
-        self.decoder.send_packet(&packet)
-            .context("Failed to send packet to SBC decoder")?;
+        loop {
+            // Find SBC syncword (0x9C)
+            let sync_pos = match self.pending.iter().position(|b| *b == 0x9C) {
+                Some(p) => p,
+                None => {
+                    // Keep a small tail in case syncword straddles packet boundary
+                    if self.pending.len() > 3 {
+                        self.pending.drain(..self.pending.len() - 3);
+                    }
+                    break;
+                }
+            };
 
-        // Receive decoded frames
-        let mut decoded_frame = Audio::empty();
-        while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
-            // Extract PCM samples from the frame
-            samples.extend(self.extract_samples(&decoded_frame)?);
+            if sync_pos > 0 {
+                self.pending.drain(..sync_pos);
+            }
+
+            // Need at least 4 bytes for SBC header
+            if self.pending.len() < 4 {
+                break;
+            }
+
+            let frame_len = match sbc_frame_length(&self.pending[..4]) {
+                Some(n) if n >= 4 && n <= 1024 => n,
+                _ => {
+                    // Bad header; skip one byte and retry
+                    self.pending.drain(..1);
+                    continue;
+                }
+            };
+
+            if self.pending.len() < frame_len {
+                // Wait for more bytes
+                break;
+            }
+
+            let frame: Vec<u8> = self.pending.drain(..frame_len).collect();
+            let packet = ffmpeg::codec::packet::Packet::copy(&frame);
+
+            self.decoder
+                .send_packet(&packet)
+                .context("Failed to send packet to SBC decoder")?;
+
+            let mut decoded_frame = Audio::empty();
+            while self.decoder.receive_frame(&mut decoded_frame).is_ok() {
+                samples.extend(self.extract_samples(&decoded_frame)?);
+            }
         }
 
         if !samples.is_empty() {
-            debug!("Decoded {} PCM samples from SBC data", samples.len());
+            debug!("Decoded {} PCM samples", samples.len());
         }
 
         Ok(samples)
@@ -82,66 +143,93 @@ impl SbcDecoder {
         // Handle different sample formats
         match format {
             ffmpeg::format::Sample::I16(sample_type) => {
-                // Interleaved i16 - direct copy
-                if sample_type == ffmpeg::format::sample::Type::Packed {
-                    let data = frame.data(0);
-                    let sample_count = num_samples * channels;
-                    
-                    for i in 0..sample_count {
-                        let offset = i * 2;
-                        if offset + 1 < data.len() {
-                            let sample = i16::from_ne_bytes([data[offset], data[offset + 1]]);
-                            samples.push(sample);
+                if sample_type == ffmpeg::format::sample::Type::Planar {
+                    // Planar i16: interleave planes.
+                    for sample_idx in 0..num_samples {
+                        for ch in 0..channels {
+                            let plane = frame.plane::<i16>(ch);
+                            if sample_idx < plane.len() {
+                                samples.push(plane[sample_idx]);
+                            }
                         }
                     }
                 } else {
-                    // Planar i16 - need to interleave channels
-                    for sample_idx in 0..num_samples {
-                        for ch in 0..channels {
-                            let data = frame.data(ch);
-                            let offset = sample_idx * 2;
-                            if offset + 1 < data.len() {
-                                let sample = i16::from_ne_bytes([data[offset], data[offset + 1]]);
-                                samples.push(sample);
+                    // Packed i16: interleaved in a single plane.
+                    let data = frame.data(0);
+                    let expected_bytes = num_samples * channels * 2;
+
+                    if channels > 1 && data.len() < expected_bytes {
+                        // Some builds/paths expose audio as if it were packed but only provide
+                        // per-channel plane sizes. Fall back to planar-style interleaving.
+                        debug!(
+                            "Packed i16 data len {} < expected {}; falling back to planar interleave",
+                            data.len(),
+                            expected_bytes
+                        );
+                        for sample_idx in 0..num_samples {
+                            for ch in 0..channels {
+                                let plane = frame.plane::<i16>(ch);
+                                if sample_idx < plane.len() {
+                                    samples.push(plane[sample_idx]);
+                                }
                             }
+                        }
+                    } else {
+                        let mut i = 0;
+                        while (i + 1) < data.len() && (i / 2) < (num_samples * channels) {
+                            samples.push(i16::from_ne_bytes([data[i], data[i + 1]]));
+                            i += 2;
                         }
                     }
                 }
             }
             ffmpeg::format::Sample::F32(sample_type) => {
-                // f32 samples - convert to i16
-                if sample_type == ffmpeg::format::sample::Type::Packed {
-                    let data = frame.data(0);
-                    let sample_count = num_samples * channels;
-                    
-                    for i in 0..sample_count {
-                        let offset = i * 4;
-                        if offset + 3 < data.len() {
-                            let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
-                            let float_sample = f32::from_ne_bytes(bytes);
-                            let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            samples.push(sample);
-                        }
-                    }
-                } else {
-                    // Planar f32 - need to interleave channels
+                if sample_type == ffmpeg::format::sample::Type::Planar {
                     for sample_idx in 0..num_samples {
                         for ch in 0..channels {
-                            let data = frame.data(ch);
-                            let offset = sample_idx * 4;
-                            if offset + 3 < data.len() {
-                                let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
-                                let float_sample = f32::from_ne_bytes(bytes);
+                            let plane = frame.plane::<f32>(ch);
+                            if sample_idx < plane.len() {
+                                let float_sample = plane[sample_idx];
                                 let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                                 samples.push(sample);
                             }
                         }
                     }
+                } else {
+                    let data = frame.data(0);
+                    let expected_bytes = num_samples * channels * 4;
+
+                    if channels > 1 && data.len() < expected_bytes {
+                        debug!(
+                            "Packed f32 data len {} < expected {}; falling back to planar interleave",
+                            data.len(),
+                            expected_bytes
+                        );
+                        for sample_idx in 0..num_samples {
+                            for ch in 0..channels {
+                                let plane = frame.plane::<f32>(ch);
+                                if sample_idx < plane.len() {
+                                    let float_sample = plane[sample_idx];
+                                    let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                    samples.push(sample);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut offset = 0;
+                        let mut sample_index = 0usize;
+                        while offset + 3 < data.len() && sample_index < (num_samples * channels) {
+                            let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                            let float_sample = f32::from_ne_bytes(bytes);
+                            let sample = (float_sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            samples.push(sample);
+                            offset += 4;
+                            sample_index += 1;
+                        }
+                    }
                 }
             }
-            _ => {
-                warn!("Unsupported audio format: {:?}, cannot extract samples", format);
-            }
+            _ => warn!("Unsupported audio format: {:?}, cannot extract samples", format),
         }
 
         Ok(samples)
@@ -164,4 +252,39 @@ impl SbcDecoder {
         
         Ok(samples)
     }
+}
+
+fn sbc_frame_length(header4: &[u8]) -> Option<usize> {
+    // header4 must contain: sync (0), info (1), bitpool (2), crc (3)
+    if header4.len() < 4 || header4[0] != 0x9C {
+        return None;
+    }
+
+    let info = header4[1];
+    let blocks = match (info >> 4) & 0x03 {
+        0 => 4,
+        1 => 8,
+        2 => 12,
+        3 => 16,
+        _ => return None,
+    };
+
+    let channel_mode = (info >> 2) & 0x03;
+    let channels = if channel_mode == 0 { 1 } else { 2 };
+
+    let subbands = if (info & 0x01) == 0 { 4 } else { 8 };
+    let bitpool = header4[2] as usize;
+
+    let joint = if channel_mode == 3 { subbands } else { 0 };
+
+    let audio_bits = match channel_mode {
+        0 | 1 => blocks * bitpool * channels, // mono / dual channel
+        2 => blocks * bitpool,                // stereo
+        3 => blocks * bitpool + joint,        // joint stereo
+        _ => return None,
+    };
+
+    let audio_bytes = (audio_bits + 7) / 8;
+    let scale_bytes = (4 * subbands * channels) / 8;
+    Some(4 + scale_bytes + audio_bytes)
 }
