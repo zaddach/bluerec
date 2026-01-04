@@ -25,7 +25,6 @@ mod media_endpoint;
 mod recorder;
 
 use agent::BluetoothAgent;
-use codec::SbcDecoder;
 use media_endpoint::MediaEndpointHandler;
 use recorder::AudioRecorder;
 
@@ -79,7 +78,7 @@ async fn main() -> Result<()> {
     let metadata = Arc::new(Mutex::new(avrcp::TrackMetadata::default()));
     let recorder = Arc::new(Mutex::new(AudioRecorder::new(args.output.clone())));
 
-    // Create and register MediaEndpoint for A2DP Sink
+    // Create and register MediaEndpoints for A2DP Sink (SBC + aptX HD)
     let endpoint_path = Path::from(format!("/org/bluez/{}/endpoint/a2dp_sink", args.adapter));
     let handler = Arc::new(MediaEndpointHandler::new(
         conn.clone(),
@@ -274,9 +273,10 @@ async fn monitor_transport_state(
 
                             // Spawn audio streaming task
                             let fd_copy = fd;
+                            let codec_kind = handler.current_codec().unwrap_or(crate::a2dp::A2dpCodecKind::Sbc);
                             let recorder_clone = recorder.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = stream_audio(fd_copy, recorder_clone).await {
+                                if let Err(e) = stream_audio(fd_copy, codec_kind, recorder_clone).await {
                                     error!("Audio streaming error: {:#}", e);
                                 }
                             });
@@ -312,6 +312,7 @@ async fn monitor_transport_state(
 /// Stream audio data from the transport file descriptor
 async fn stream_audio(
     fd: i32,
+    codec_kind: crate::a2dp::A2dpCodecKind,
     recorder: Arc<Mutex<AudioRecorder>>,
 ) -> Result<()> {
     info!("Starting audio streaming from fd {}", fd);
@@ -321,8 +322,8 @@ async fn stream_audio(
         .map(|r| r.audio_config())
         .unwrap_or((44100, 2));
 
-    let mut decoder = SbcDecoder::new_with_config(sample_rate, channels)
-        .context("Failed to create SBC decoder")?;
+    let mut decoder = codec::AudioDecoder::new(codec_kind, sample_rate, channels)
+        .context("Failed to create audio decoder")?;
 
     // Convert raw fd to tokio async file
     let mut file = unsafe {
@@ -332,17 +333,12 @@ async fn stream_audio(
     let mut buffer = vec![0u8; 4096];
     let mut total_bytes = 0;
 
-    fn maybe_extract_a2dp_sbc_payload(packet: &[u8]) -> &[u8] {
-        // BlueZ transports may deliver either:
-        // - RTP packets, with payload = 1 byte SBC payload header + SBC frames, OR
-        // - raw SBC frames directly.
-        //
-        // IMPORTANT: the SBC syncword is 0x9C, whose top bits are "10" (same as RTP v2),
-        // so we must not treat "version==2" as sufficient evidence of RTP.
+    fn maybe_extract_a2dp_payload(packet: &[u8], codec_kind: crate::a2dp::A2dpCodecKind) -> &[u8] {
+        // BlueZ transports may deliver either RTP packets or raw codec frames.
         if packet.len() < 2 {
             return packet;
         }
-        if packet[0] == 0x9C {
+        if codec_kind == crate::a2dp::A2dpCodecKind::Sbc && packet[0] == 0x9C {
             // Definitely raw SBC.
             return packet;
         }
@@ -386,13 +382,24 @@ async fn stream_audio(
         }
 
         let payload = &packet[header_len..end];
-        // For SBC-over-RTP, payload[0] is SBC payload header, and payload[1] should be SBC syncword 0x9C.
-        if payload.len() < 2 || payload[1] != 0x9C {
-            return packet;
-        }
 
-        // Skip the SBC payload header byte.
-        &payload[1..]
+        match codec_kind {
+            crate::a2dp::A2dpCodecKind::Sbc => {
+                // For SBC-over-RTP, payload[0] is SBC payload header, and payload[1] should be SBC syncword 0x9C.
+                if payload.len() < 2 || payload[1] != 0x9C {
+                    return packet;
+                }
+                &payload[1..]
+            }
+            crate::a2dp::A2dpCodecKind::AptxHd => {
+                // aptX HD uses raw codec frames in RTP payload (no SBC payload header).
+                if payload.is_empty() {
+                    packet
+                } else {
+                    payload
+                }
+            }
+        }
     }
 
     loop {
@@ -407,9 +414,9 @@ async fn stream_audio(
 
                 // Decode SBC data
                 let packet = &buffer[..n];
-                let sbc_payload = maybe_extract_a2dp_sbc_payload(packet);
+                let payload = maybe_extract_a2dp_payload(packet, codec_kind);
 
-                match decoder.decode(sbc_payload) {
+                match decoder.decode(payload) {
                     Ok(samples) => {
                         debug!("Decoded {} samples", samples.len());
                         

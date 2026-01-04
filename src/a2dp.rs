@@ -7,6 +7,45 @@ pub const A2DP_CODEC_MPEG12: u8 = 0x01;
 pub const A2DP_CODEC_MPEG24: u8 = 0x02;
 pub const A2DP_CODEC_ATRAC: u8 = 0x03;
 
+// Vendor codec marker (A2DP spec)
+pub const A2DP_CODEC_VENDOR: u8 = 0xFF;
+
+// Vendor codecs
+//
+// Upstream BlueZ/PulseAudio codec headers define:
+// - aptX (classic): vendor_id=0x0000004F, codec_id=0x0001
+// - aptX HD:        vendor_id=0x000000D7, codec_id=0x0024
+//
+// Phones are picky about these IDs; advertising the wrong vendor_id will
+// usually cause the source to ignore the endpoint and fall back to SBC.
+pub const A2DP_VENDOR_ID_APTX: u32 = 0x0000_004F;
+pub const A2DP_CODEC_ID_APTX: u16 = 0x0001;
+
+pub const A2DP_VENDOR_ID_APTX_HD: u32 = 0x0000_00D7;
+pub const A2DP_CODEC_ID_APTX_HD: u16 = 0x0024;
+
+// aptX / aptX HD bit masks (nibble fields)
+pub const APTX_CHANNEL_MODE_MONO: u8 = 0x01;
+pub const APTX_CHANNEL_MODE_STEREO: u8 = 0x02;
+
+pub const APTX_SAMPLING_FREQ_44100: u8 = 0x02;
+pub const APTX_SAMPLING_FREQ_48000: u8 = 0x01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A2dpCodecKind {
+    Sbc,
+    AptxHd,
+}
+
+impl A2dpCodecKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            A2dpCodecKind::Sbc => "sbc",
+            A2dpCodecKind::AptxHd => "aptx_hd",
+        }
+    }
+}
+
 // SBC capabilities bit layout (A2DP spec / BlueZ):
 //
 // Byte 0:
@@ -226,5 +265,25 @@ impl SbcConfiguration {
             ChannelMode::Mono => 1,
             _ => 2,
         }
+    }
+
+    pub fn aptx_hd_sink_capabilities() -> Vec<u8> {
+        // Upstream struct layout (little endian):
+        //   a2dp_vendor_codec_t (6 bytes: vendor_id LE + codec_id LE)
+        //   a2dp_aptx_t byte: channel_mode (low nibble) + frequency (high nibble)
+        //   4 bytes reserved
+        // Total: 11 bytes.
+        let mut caps = Vec::with_capacity(11);
+        caps.extend_from_slice(&A2DP_VENDOR_ID_APTX_HD.to_le_bytes());
+        caps.extend_from_slice(&A2DP_CODEC_ID_APTX_HD.to_le_bytes());
+
+        // Advertise stereo + 44.1/48kHz.
+        let frequency = APTX_SAMPLING_FREQ_44100 | APTX_SAMPLING_FREQ_48000;
+        let channel_mode = APTX_CHANNEL_MODE_STEREO;
+        caps.push((frequency << 4) | (channel_mode & 0x0F));
+
+        // Reserved bytes
+        caps.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        caps
     }
 }
