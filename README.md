@@ -1,14 +1,15 @@
 # BlueRec - A2DP Bluetooth Audio Recorder
 
-A Rust command-line application that emulates an A2DP Bluetooth headset to record streamed audio from Bluetooth devices. It supports AVRCP metadata (song titles, artists, track numbers) for automatic file naming and optional MP3 compression.
+A Rust command-line application that emulates an A2DP Bluetooth headset. It supports AVRCP metadata (song titles, artists, track numbers) for automatic file naming and optional MP3 compression.
+
+This is a purely vibe-coded application. I've used it to learn coding with Copilot on the one hand, and learn about bluez and the Advanced Audio Distribution Profile (A2DP).
 
 ## Features
 
 - 🎧 **A2DP Sink Emulation**: Acts as a Bluetooth audio receiver (headset/speaker)
 - 📝 **AVRCP Metadata Support**: Automatically names recordings using track information
-- 🎵 **SBC Codec Support**: Decodes SBC-encoded audio streams
+- 🎵 **SBC and Apt-X Codec Support**: Decodes SBC-encoded and Apt-X-encoded audio streams
 - 💾 **WAV Recording**: Records audio to high-quality WAV files
-- 🗜️ **Optional MP3 Compression**: Compress recordings using LAME encoder
 - 🖥️ **CLI Interface**: Easy-to-use command-line interface with clap
 
 ## Prerequisites
@@ -40,27 +41,16 @@ sudo pacman -S bluez dbus ffmpeg clang
    sudo systemctl enable bluetooth
    ```
 
-2. Make your device discoverable:
+2. Make sure bluez doesn't provide a sink:
    ```bash
-   bluetoothctl
-   # In bluetoothctl:
-   power on
-   discoverable on
-   pairable on
+   systemctl --user stop wireplumber.service
    ```
 
 ## Building
 
-### Basic Build (WAV only)
-
+### Basic Build
 ```bash
 cargo build --release
-```
-
-### Build with MP3 Support
-
-```bash
-cargo build --release --features mp3
 ```
 
 ## Usage
@@ -109,7 +99,6 @@ BlueRec implements the Bluetooth A2DP (Advanced Audio Distribution Profile) sink
 4. **Decode & Record**: Decodes SBC frames to PCM and writes to WAV files
 5. **Capture Metadata**: Listens for AVRCP metadata (track title, artist, album)
 6. **Smart Naming**: Uses metadata to create meaningful filenames like "01 - Artist - Song Title.wav"
-7. **Optional Compression**: Converts WAV to MP3 after recording completes
 
 ### Architecture
 
@@ -134,10 +123,9 @@ Bluetooth Device (Phone/Computer)
    Audio Recorder
          |
          +---> WAV Writer
-         +---> [Optional] MP3 Encoder
          |
          v
-    Output File: "01 - Artist - Title.mp3"
+    Output File: "01 - Artist - Title.wav"
 ```
 
 ## File Naming
