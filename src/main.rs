@@ -28,6 +28,29 @@ use agent::BluetoothAgent;
 use media_endpoint::MediaEndpointHandler;
 use recorder::AudioRecorder;
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum PreferredSampleRate {
+    #[value(name = "16000")]
+    Hz16000,
+    #[value(name = "32000")]
+    Hz32000,
+    #[value(name = "44100")]
+    Hz44100,
+    #[value(name = "48000")]
+    Hz48000,
+}
+
+impl PreferredSampleRate {
+    fn hz(self) -> u32 {
+        match self {
+            PreferredSampleRate::Hz16000 => 16_000,
+            PreferredSampleRate::Hz32000 => 32_000,
+            PreferredSampleRate::Hz44100 => 44_100,
+            PreferredSampleRate::Hz48000 => 48_000,
+        }
+    }
+}
+
 /// A2DP Bluetooth headset emulator for recording audio streams
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -47,6 +70,10 @@ struct Args {
     /// Bluetooth adapter to use (e.g., hci0)
     #[arg(short, long, default_value = "hci0")]
     adapter: String,
+
+    /// Preferred sampling rate (Hz) to request from the source during codec negotiation
+    #[arg(long, value_enum)]
+    preferred_sample_rate: Option<PreferredSampleRate>,
 }
 
 #[tokio::main]
@@ -85,6 +112,7 @@ async fn main() -> Result<()> {
         endpoint_path.clone(),
         metadata.clone(),
         recorder.clone(),
+        args.preferred_sample_rate.map(|r| r.hz()),
     ));
 
     // Register the MediaEndpoint with BlueZ

@@ -110,19 +110,52 @@ pub enum AllocationMethod {
 impl SbcConfiguration {
     /// Parse SBC capabilities from A2DP capabilities array
     pub fn from_capabilities(caps: &[u8]) -> Result<Self> {
+        Self::from_capabilities_with_preferred(caps, None)
+    }
+
+    /// Parse SBC capabilities from A2DP capabilities array, preferring a specific sample rate when possible.
+    pub fn from_capabilities_with_preferred(caps: &[u8], preferred_sample_rate: Option<u32>) -> Result<Self> {
         if caps.len() < 4 {
             anyhow::bail!("Invalid SBC capabilities length");
         }
 
-        // Parse sampling frequency (prefer highest quality)
-        let sampling_frequency = if caps[0] & SBC_SAMPLING_FREQ_48000 != 0 {
-            48000
+        let preferred_bit = match preferred_sample_rate {
+            Some(48_000) => Some(SBC_SAMPLING_FREQ_48000),
+            Some(44_100) => Some(SBC_SAMPLING_FREQ_44100),
+            Some(32_000) => Some(SBC_SAMPLING_FREQ_32000),
+            Some(16_000) => Some(SBC_SAMPLING_FREQ_16000),
+            _ => None,
+        };
+
+        // Parse sampling frequency (prefer requested rate, else highest quality)
+        let sampling_frequency = if let Some(bit) = preferred_bit {
+            if caps[0] & bit != 0 {
+                match bit {
+                    SBC_SAMPLING_FREQ_48000 => 48_000,
+                    SBC_SAMPLING_FREQ_44100 => 44_100,
+                    SBC_SAMPLING_FREQ_32000 => 32_000,
+                    SBC_SAMPLING_FREQ_16000 => 16_000,
+                    _ => unreachable!(),
+                }
+            } else if caps[0] & SBC_SAMPLING_FREQ_48000 != 0 {
+                48_000
+            } else if caps[0] & SBC_SAMPLING_FREQ_44100 != 0 {
+                44_100
+            } else if caps[0] & SBC_SAMPLING_FREQ_32000 != 0 {
+                32_000
+            } else if caps[0] & SBC_SAMPLING_FREQ_16000 != 0 {
+                16_000
+            } else {
+                anyhow::bail!("No valid sampling frequency in capabilities");
+            }
+        } else if caps[0] & SBC_SAMPLING_FREQ_48000 != 0 {
+            48_000
         } else if caps[0] & SBC_SAMPLING_FREQ_44100 != 0 {
-            44100
+            44_100
         } else if caps[0] & SBC_SAMPLING_FREQ_32000 != 0 {
-            32000
+            32_000
         } else if caps[0] & SBC_SAMPLING_FREQ_16000 != 0 {
-            16000
+            16_000
         } else {
             anyhow::bail!("No valid sampling frequency in capabilities");
         };
@@ -260,6 +293,32 @@ impl SbcConfiguration {
         ]
     }
 
+    /// Default sink capabilities, optionally constraining the advertised sampling frequency to a single preferred rate.
+    ///
+    /// This is the most reliable way to "ask the source" for a specific rate, since many sources will choose 48kHz
+    /// whenever it is present in the capability bitmask.
+    pub fn default_sink_capabilities_with_preferred(preferred_sample_rate: Option<u32>) -> Vec<u8> {
+        let mut caps = Self::default_sink_capabilities();
+        if caps.is_empty() {
+            return caps;
+        }
+
+        let preferred_bit = match preferred_sample_rate {
+            Some(48_000) => Some(SBC_SAMPLING_FREQ_48000),
+            Some(44_100) => Some(SBC_SAMPLING_FREQ_44100),
+            Some(32_000) => Some(SBC_SAMPLING_FREQ_32000),
+            Some(16_000) => Some(SBC_SAMPLING_FREQ_16000),
+            _ => None,
+        };
+
+        if let Some(bit) = preferred_bit {
+            // Keep channel mode bits (low nibble), replace frequency bits (high nibble).
+            caps[0] = (caps[0] & 0x0F) | bit;
+        }
+
+        caps
+    }
+
     pub fn channels(&self) -> u16 {
         match self.channel_mode {
             ChannelMode::Mono => 1,
@@ -283,6 +342,24 @@ impl SbcConfiguration {
         caps.push((frequency << 4) | (channel_mode & 0x0F));
 
         // Reserved bytes
+        caps.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        caps
+    }
+
+    pub fn aptx_hd_sink_capabilities_with_preferred(preferred_sample_rate: Option<u32>) -> Vec<u8> {
+        // Only 44.1/48kHz are defined for this codec blob here.
+        let frequency = match preferred_sample_rate {
+            Some(48_000) => APTX_SAMPLING_FREQ_48000,
+            Some(44_100) => APTX_SAMPLING_FREQ_44100,
+            _ => APTX_SAMPLING_FREQ_44100 | APTX_SAMPLING_FREQ_48000,
+        };
+
+        let mut caps = Vec::with_capacity(11);
+        caps.extend_from_slice(&A2DP_VENDOR_ID_APTX_HD.to_le_bytes());
+        caps.extend_from_slice(&A2DP_CODEC_ID_APTX_HD.to_le_bytes());
+
+        let channel_mode = APTX_CHANNEL_MODE_STEREO;
+        caps.push((frequency << 4) | (channel_mode & 0x0F));
         caps.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         caps
     }

@@ -30,6 +30,7 @@ struct EndpointShared {
     codec: Option<A2dpCodecKind>,
     sbc_config: Option<SbcConfiguration>,
     raw_configuration: Vec<u8>,
+    preferred_sample_rate: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -54,11 +55,15 @@ impl MediaEndpointHandler {
         endpoint_path: Path<'static>,
         metadata: Arc<Mutex<TrackMetadata>>,
         recorder: Arc<Mutex<AudioRecorder>>,
+        preferred_sample_rate: Option<u32>,
     ) -> Self {
         let sbc_endpoint_path = endpoint_path;
         let aptx_hd_endpoint_path = Path::from(format!("{}_aptx_hd", sbc_endpoint_path));
 
-        let shared: Arc<Mutex<EndpointShared>> = Arc::new(Mutex::new(EndpointShared::default()));
+        let shared: Arc<Mutex<EndpointShared>> = Arc::new(Mutex::new(EndpointShared {
+            preferred_sample_rate,
+            ..EndpointShared::default()
+        }));
 
         let sbc_data = EndpointObjectData {
             codec: A2dpCodecKind::Sbc,
@@ -186,6 +191,12 @@ impl MediaEndpointHandler {
                     info!("SelectConfiguration called (codec={})", data.codec.name());
                     debug!("Remote capabilities: {:?}", capabilities);
 
+                    let preferred_sample_rate = data
+                        .shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.preferred_sample_rate);
+
                     match data.codec {
                         A2dpCodecKind::Sbc => {
                             if capabilities.len() < 4 {
@@ -195,7 +206,10 @@ impl MediaEndpointHandler {
                                 )));
                             }
 
-                            let config = SbcConfiguration::from_capabilities(&capabilities)
+                            let config = SbcConfiguration::from_capabilities_with_preferred(
+                                &capabilities,
+                                preferred_sample_rate,
+                            )
                                 .map_err(|e| {
                                     error!("Failed to parse SBC capabilities: {}", e);
                                     dbus::MethodErr::failed(&format!("Invalid capabilities: {}", e))
@@ -230,13 +244,33 @@ impl MediaEndpointHandler {
                             let freq_mask = (b >> 4) & 0x0F;
                             let ch_mask = b & 0x0F;
 
-                            // Prefer 48kHz stereo if available.
-                            let chosen_freq = if freq_mask & APTX_SAMPLING_FREQ_48000 != 0 {
+                            let preferred_freq_bit = match preferred_sample_rate {
+                                Some(48_000) => Some(APTX_SAMPLING_FREQ_48000),
+                                Some(44_100) => Some(APTX_SAMPLING_FREQ_44100),
+                                _ => None,
+                            };
+
+                            // Prefer requested sample rate when possible, else keep existing 48k->44.1k preference.
+                            let chosen_freq = if let Some(bit) = preferred_freq_bit {
+                                if freq_mask & bit != 0 {
+                                    bit
+                                } else if freq_mask & APTX_SAMPLING_FREQ_48000 != 0 {
+                                    APTX_SAMPLING_FREQ_48000
+                                } else if freq_mask & APTX_SAMPLING_FREQ_44100 != 0 {
+                                    APTX_SAMPLING_FREQ_44100
+                                } else {
+                                    return Err(dbus::MethodErr::failed(
+                                        "No supported aptX HD sampling frequency",
+                                    ));
+                                }
+                            } else if freq_mask & APTX_SAMPLING_FREQ_48000 != 0 {
                                 APTX_SAMPLING_FREQ_48000
                             } else if freq_mask & APTX_SAMPLING_FREQ_44100 != 0 {
                                 APTX_SAMPLING_FREQ_44100
                             } else {
-                                return Err(dbus::MethodErr::failed("No supported aptX HD sampling frequency"));
+                                return Err(dbus::MethodErr::failed(
+                                    "No supported aptX HD sampling frequency",
+                                ));
                             };
 
                             let chosen_ch = if ch_mask & APTX_CHANNEL_MODE_STEREO != 0 {
@@ -343,6 +377,12 @@ impl MediaEndpointHandler {
     /// Register the MediaEndpoint with BlueZ Media interface
     pub async fn register_endpoint(&self, adapter: &str) -> Result<()> {
         let media_path = format!("/org/bluez/{}", adapter);
+
+        let preferred_sample_rate = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.preferred_sample_rate);
         
         info!("Registering A2DP Sink endpoint at {}", self.sbc_endpoint_path);
 
@@ -367,6 +407,15 @@ impl MediaEndpointHandler {
                 Variant(Box::new(SbcConfiguration::default_sink_capabilities())),
             );
 
+            if preferred_sample_rate.is_some() {
+                properties.insert(
+                    "Capabilities".to_string(),
+                    Variant(Box::new(SbcConfiguration::default_sink_capabilities_with_preferred(
+                        preferred_sample_rate,
+                    ))),
+                );
+            }
+
             proxy
                 .method_call::<(), _, _, _>(
                     MEDIA_INTERFACE,
@@ -389,7 +438,9 @@ impl MediaEndpointHandler {
             properties.insert("Codec".to_string(), Variant(Box::new(A2DP_CODEC_VENDOR)));
             properties.insert(
                 "Capabilities".to_string(),
-                Variant(Box::new(SbcConfiguration::aptx_hd_sink_capabilities())),
+                Variant(Box::new(SbcConfiguration::aptx_hd_sink_capabilities_with_preferred(
+                    preferred_sample_rate,
+                ))),
             );
 
             proxy
