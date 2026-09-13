@@ -74,6 +74,10 @@ struct Args {
     /// Preferred sampling rate (Hz) to request from the source during codec negotiation
     #[arg(long, value_enum)]
     preferred_sample_rate: Option<PreferredSampleRate>,
+
+    /// Starting song counter (first recording will use this number)
+    #[arg(long, default_value_t = 1)]
+    counter: u32,
 }
 
 #[tokio::main]
@@ -104,6 +108,14 @@ async fn main() -> Result<()> {
     // Create shared state for metadata and recording
     let metadata = Arc::new(Mutex::new(avrcp::TrackMetadata::default()));
     let recorder = Arc::new(Mutex::new(AudioRecorder::new(args.output.clone())));
+
+    // Apply starting counter
+    if let Ok(mut rec_guard) = recorder.lock() {
+        rec_guard.set_starting_counter(args.counter);
+        info!("Recording counter starts at {}", args.counter);
+    } else {
+        error!("Failed to lock AudioRecorder to set starting counter");
+    }
 
     // Create and register MediaEndpoints for A2DP Sink (SBC + aptX HD)
     let endpoint_path = Path::from(format!("/org/bluez/{}/endpoint/a2dp_sink", args.adapter));

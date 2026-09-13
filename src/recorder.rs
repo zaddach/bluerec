@@ -52,6 +52,16 @@ impl AudioRecorder {
         self.sample_bits = sample_bits;
     }
 
+    /// Set the starting counter for recordings. The first recording will be
+    /// numbered using this value.
+    pub fn set_starting_counter(&mut self, start: u32) {
+        // To ensure the first call to start_recording increments into the
+        // requested start value, store start - 1. Use saturating_sub to avoid
+        // underflow when start is 0.
+        self.recording_counter = start.saturating_sub(1);
+        info!("Recording counter set to {}", start);
+    }
+
     pub fn audio_config(&self) -> (u32, u16) {
         (self.sample_rate, self.channels)
     }
